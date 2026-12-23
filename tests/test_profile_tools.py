@@ -261,6 +261,9 @@ def test_gateway_config_and_http_lan_fallback(monkeypatch, tmp_path):
         def getresponse(self):
             return self
 
+        def getheader(self, name, default=None):
+            return default
+
         def read(self, size):
             return b'{"ok": true}'
 

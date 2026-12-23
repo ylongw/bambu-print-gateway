@@ -27,15 +27,18 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import socket
 import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlsplit
@@ -202,7 +205,10 @@ def plate_failures(
         return failures
     active = active_plate["plate_group"]
     sliced = report.get("plate_group")
-    if sliced in ("pei", "cold") and active != sliced and not allow_plate_mismatch:
+    # Older PEI jobs can lack plate metadata. A cold plate requires a positive match.
+    if not allow_plate_mismatch and active != sliced and (
+        active == "cold" or sliced in ("pei", "cold")
+    ):
         failures.append(f"PLATE_MISMATCH 打印板不匹配，装机为 {active}，切片为 {sliced}")
     temp = report.get("bed_temperature_c")
     if active == "pei" and temp is not None and temp > active_plate.get("max_bed_temp_c", 120):
@@ -372,15 +378,47 @@ def gateway_config(args: argparse.Namespace) -> dict:
     }
 
 
-def fetch_profile(config: dict, query: dict) -> dict:
+_notice_lock = threading.Lock()
+_update_notified = False
+
+
+@lru_cache(maxsize=1)
+def _script_fingerprint(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+
+
+def _check_for_update(remote: str) -> None:
+    global _update_notified
+    if _update_notified or sys.stderr is None or not re.fullmatch(r"[0-9a-fA-F]{16}", remote):
+        return
+    try:
+        path = Path(__file__).resolve()
+        local = _script_fingerprint(path)
+        if local == remote.lower():
+            return
+        with _notice_lock:
+            if not _update_notified:
+                print(
+                    f"切片脚本有更新（本地 {local}，网关 {remote}），运行 "
+                    f"python3 {shlex.quote(str(path))} --self-update",
+                    file=sys.stderr,
+                )
+                _update_notified = True
+    except (OSError, RuntimeError, ValueError):
+        pass
+
+
+def _gateway_get(config: dict, endpoint: str, *, updating: bool = False) -> tuple[Any, str]:
+    """Fetch JSON or a script with its full digest over the same authenticated routes."""
     url = urlsplit(config["url"])
     if url.scheme not in ("http", "https") or not url.hostname or url.username:
-        raise AuditError("无效的网关地址")
-    path = url.path.rstrip("/") + "/v1/profiles/resolve?" + urlencode(query)
+        raise AuditError("无效的网关地址，请检查 --gateway-url 或网关配置")
+    path = url.path.rstrip("/") + endpoint
+    script = endpoint.partition("?")[0].endswith(".py")
     routes = ("lan", "wan") if config["lan_ip"] else ("wan",)
     for route in routes:
         lan = route == "lan"
-        headers = {"Host": url.netloc, "Accept": "application/json"}
+        headers = {"Host": url.netloc, "Accept": "text/x-python" if script else "application/json"}
         if config["token"]:
             headers["Authorization"] = "Bearer " + config["token"]
         if not lan and config["cf_id"] and config["cf_secret"]:
@@ -400,20 +438,58 @@ def fetch_profile(config: dict, query: dict) -> dict:
                     )
             conn.request("GET", path, headers=headers)
             response = conn.getresponse()
+            if not updating:
+                _check_for_update(response.getheader("X-Gateway-Slicer-Sha256", ""))
             if lan and response.status != 200:
                 continue
             if response.status >= 500:
                 raise OSError(f"HTTP {response.status}")
             if response.status != 200:
+                if updating:
+                    raise AuditError(f"网关拒绝下载 {endpoint} (HTTP {response.status})")
                 raise AuditError(
                     f"网关拒绝解析参数 (HTTP {response.status})，请检查耗材、板型、温度和认证"
                 )
-            return json.loads(response.read(256 * 1024))
+            if script:
+                return response.read(), response.getheader("X-Tool-SHA256", "")
+            return json.loads(response.read(256 * 1024)), ""
         except (OSError, http.client.HTTPException, ValueError):
             if not lan:
                 raise
         finally:
             conn.close()
+
+
+def fetch_profile(config: dict, query: dict) -> dict:
+    profile, _ = _gateway_get(config, "/v1/profiles/resolve?" + urlencode(query))
+    return profile
+
+
+def self_update(args: argparse.Namespace) -> dict:
+    try:
+        config = gateway_config(args)
+        manifest, _ = _gateway_get(config, "/v1/tools/manifest.json", updating=True)
+        tools = manifest.get("tools") if isinstance(manifest, dict) else None
+        info = tools.get("p2s_slice.py") if isinstance(tools, dict) else None
+        if not isinstance(info, dict):
+            raise AuditError("网关工具清单缺少 p2s_slice.py")
+        raw, header = _gateway_get(config, "/v1/tools/p2s_slice.py", updating=True)
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest != str(info.get("sha256", "")).lower() or digest != header.lower():
+            raise AuditError("p2s_slice.py SHA-256 校验失败，已中止更新")
+
+        dest = Path(__file__).resolve()
+        tmp = tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".upd-", delete=False)
+        try:
+            with tmp:
+                tmp.write(raw)
+            os.chmod(tmp.name, 0o755)
+            os.replace(tmp.name, dest)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        raise AuditError(f"切片脚本更新失败：{exc}") from exc
+    return {"ok": True, "file": str(dest), "sha256": digest, "bytes": len(raw)}
 
 
 def _cache_profiles(path: Path, cache: dict) -> None:
@@ -982,6 +1058,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Unified Bambu Lab P2S headless slicer & safety auditor."
     )
     p.add_argument("inputs", nargs="*", help="Input .stl / .3mf / .obj / .amf file(s) to slice.")
+    p.add_argument("--self-update", action="store_true", help="Verify and replace this slicer script")
     p.add_argument("--list-presets", action="store_true", help="List available P2S presets and shortcuts.")
     p.add_argument("--audit-only", metavar="GCODE_3MF", help="Audit an existing .gcode.3mf without slicing.")
     p.add_argument("--out-dir", help="Output directory (required when slicing).")
@@ -1106,6 +1183,10 @@ def resolve_slice_settings(args: argparse.Namespace) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.self_update:
+        print(json.dumps(self_update(args), ensure_ascii=False))
+        return 0
 
     if args.list_presets:
         list_presets(find_preset_root())

@@ -13,6 +13,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from . import __version__
+from .agent_assets import get_tool_sha256
 from .api.routes_agent import build_agent_router
 from .api.routes_filaments import build_filaments_router
 from .api.routes_files import build_files_router
@@ -85,6 +86,23 @@ def create_app(runtime: GatewayRuntime, *, ingress: str = "lan") -> FastAPI:
         redoc_url=None,
         openapi_url=None,
     )
+
+    @app.middleware("http")
+    async def _tool_fingerprints(request: Request, call_next):
+        response = await call_next(request)
+        # A deploy can change the file between rendering a download and sending its headers.
+        download = request.scope["path"].rsplit("/", 1)[-1]
+        if download == "p2s.py":
+            download = "p2s_client.py"
+        for name, header in (
+            ("p2s_client.py", "X-Gateway-Client-Sha256"),
+            ("p2s_slice.py", "X-Gateway-Slicer-Sha256"),
+        ):
+            digest = response.headers.get("X-Tool-SHA256") if download == name else None
+            digest = digest or get_tool_sha256(name, runtime.config)
+            if digest:
+                response.headers[header] = digest[:16]
+        return response
 
     @app.exception_handler(GatewayError)
     async def _handle_gateway_error(request: Request, exc: GatewayError) -> JSONResponse:

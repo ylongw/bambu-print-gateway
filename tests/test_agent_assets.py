@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 
 from fastapi.testclient import TestClient
 
-from bambu_print_gateway.app import create_app
+from bambu_print_gateway import agent_assets
+from bambu_print_gateway.app import GatewayRuntime, create_app
+from bambu_print_gateway.config import AuthConfig
 
 from .conftest import (
     ALICE_TOKEN,
@@ -23,7 +26,8 @@ def test_agent_guides_capabilities_and_tools_manifest(runtime_pair):
     headers = {"Authorization": f"Bearer {ALICE_TOKEN}"}
 
     # Unauthenticated access rejected
-    assert client.get("/v1/agent/guide.md").status_code == 401
+    denied = client.get("/v1/agent/guide.md")
+    assert denied.status_code == 401
     assert client.get("/v1/tools/manifest.json").status_code == 401
 
     guide = client.get("/v1/agent/guide.md", headers=headers)
@@ -31,6 +35,8 @@ def test_agent_guides_capabilities_and_tools_manifest(runtime_pair):
     assert "alice" in guide.text
     assert "p2s_client.py" in guide.text
     assert "p2s_slice.py" in guide.text
+    assert "self-update --in-place" in guide.text
+    assert "p2s_slice.py --self-update" in guide.text
     assert "ams-drying stop" in guide.text
     assert TEST_PRINTER_CODE not in guide.text
     assert TEST_PRINTER_SERIAL not in guide.text
@@ -61,8 +67,52 @@ def test_agent_guides_capabilities_and_tools_manifest(runtime_pair):
         actual_sha = hashlib.sha256(dl.content).hexdigest()
         assert actual_sha == meta["sha256"]
         assert dl.headers["x-tool-sha256"] == actual_sha
+        header = "X-Gateway-Client-Sha256" if name == "p2s_client.py" else "X-Gateway-Slicer-Sha256"
+        for response in (denied, guide, manifest, dl):
+            assert response.headers[header] == actual_sha[:16]
         assert TEST_PRINTER_CODE not in dl.text
 
     # Path traversal / unknown tool rejected
     assert client.get("/v1/tools/unknown.py", headers=headers).status_code == 404
     assert client.get("/v1/tools/..%2Fconfig.py", headers=headers).status_code in (400, 404)
+
+
+def test_rendered_fingerprints_follow_file_and_config_changes(make_config, monkeypatch, tmp_path):
+    config = replace(make_config(cf_enabled=False), auth=AuthConfig(mode="none"))
+    client = TestClient(create_app(GatewayRuntime.from_config(config), ingress="wan"))
+    names = {"p2s_client.py": "X-Gateway-Client-Sha256", "p2s_slice.py": "X-Gateway-Slicer-Sha256"}
+    for name in names:
+        (tmp_path / name).write_bytes((agent_assets.TOOLS_DIR / name).read_bytes())
+    monkeypatch.setattr(agent_assets, "TOOLS_DIR", tmp_path)
+    reads = []
+    original = agent_assets.get_tool_content
+
+    def tracked(name, config):
+        reads.append(name)
+        return original(name, config)
+
+    monkeypatch.setattr(agent_assets, "get_tool_content", tracked)
+    headers = client.get("/healthz").headers
+    assert client.get("/missing").status_code == 404
+    assert sorted(reads) == sorted(names)
+    for name, header in names.items():
+        raw = client.get("/v1/tools/" + name).raise_for_status().content
+        assert config.server.public_url.encode() in raw
+        assert config.server.lan_hint_ip.encode() in raw
+        assert hashlib.sha256(raw).hexdigest()[:16] == headers[header]
+        assert agent_assets.get_tool_sha256(name, config) == hashlib.sha256(raw).hexdigest()
+
+    script = tmp_path / "p2s_slice.py"
+    script.write_bytes(script.read_bytes() + b"\n# revised\n")
+    changed = client.get("/p2s_slice.py")
+    assert changed.headers[names[script.name]] != headers[names[script.name]]
+    assert changed.headers[names[script.name]] == hashlib.sha256(changed.content).hexdigest()[:16]
+    assert client.get("/healthz").headers[names[script.name]] == changed.headers[names[script.name]]
+    assert reads.count(script.name) == 2
+
+    other = replace(config, server=replace(config.server, lan_hint_port=8443))
+    for name in names:
+        for cfg in (other, replace(config, auth=AuthConfig(mode="token")), config):
+            text, expected = original(name, cfg)
+            assert agent_assets.get_tool_sha256(name, cfg) == expected
+            assert expected == hashlib.sha256(text.encode()).hexdigest()

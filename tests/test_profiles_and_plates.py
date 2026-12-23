@@ -442,9 +442,18 @@ def test_real_bed_and_petg_warnings(client, tmp_path, capsys):
 
 
 @pytest.mark.parametrize(
-    "active,bed", [("custom_cold_a", "textured_plate"), ("pei", "supertack_plate")]
+    "active,bed",
+    [
+        ("custom_cold_a", "textured_plate"),
+        ("custom_cold_a", "Smooth PEI Plate"),
+        ("custom_cold_a", "High Temp Plate"),
+        ("custom_cold_a", "Engineering Plate"),
+        ("custom_cold_a", ""),
+        ("pei", "supertack_plate"),
+    ],
 )
-def test_mismatch_both_directions(client, active, bed):
+def test_mismatch_both_directions(client, active, bed, monkeypatch):
+    monkeypatch.setattr(engine, "list_storage_entries", lambda *a, **kw: pytest.fail("unsafe upload"))
     client.put(PLATE, json={"plate_id": active})
     files = {"file": ("part.gcode.3mf", sliced(bed, 70 if active != "pei" else 55))}
     for action in ("inspect", "upload"):
@@ -455,10 +464,36 @@ def test_mismatch_both_directions(client, active, bed):
     assert r.json()["audit"]["pass"]
 
 
+@pytest.mark.parametrize("bed,group", [("", "unknown"), ("Smooth PEI Plate", "other")])
+def test_legacy_plate_metadata_on_pei_and_local_cold_audit(client, tmp_path, bed, group):
+    blob = sliced(bed)
+    files = {"file": ("part.gcode.3mf", blob)}
+    audit = client.post("/v1/projects/inspect", files=files).json()["audit"]
+    assert audit["pass"] and audit["plate_group"] == group
+    path = tmp_path / "part.gcode.3mf"
+    path.write_bytes(blob)
+    result = p2s_slice.audit_gcode_3mf(path, active_plate={"plate_group": "cold"})
+    assert not result["pass"] and any("PLATE_MISMATCH" in f for f in result["failures"])
+
+
+def test_cold_safety_with_legacy_audit_fields():
+    active = {"plate_group": "cold", "max_bed_temp_c": 120}
+    assert "PLATE_MISMATCH" in p2s_slice.plate_failures({}, active)[0]
+    failures = p2s_slice.plate_failures(
+        {"bed_temperature_c": 101, "z_offset_mm": -0.01, "bed_type": "Cool Plate"},
+        active,
+        allow_plate_mismatch=True,
+    )
+    assert len(failures) == 3
+    assert "COLD_PLATE_TEMP_EXCEEDED" in failures[0]
+    assert "COLD_PLATE_NEGATIVE_Z" in failures[1]
+    assert "Cool Plate" in failures[2]
+
+
 @pytest.mark.parametrize("extra", [" M190 S100.1\nM140 S55", " G29.1 Z-0.02\nG29.1 Z0.03"])
 def test_cold_hard_limits_even_with_mismatch_allowed(client, extra):
     client.put(PLATE, json={"plate_id": "custom_cold_a"})
-    for bed in ("supertack_plate", "textured_plate", ""):
+    for bed in ("supertack_plate", "textured_plate", "hot_plate", ""):
         r = client.post(
             "/v1/projects/inspect",
             data={"allow_plate_mismatch": "true"},
@@ -468,7 +503,8 @@ def test_cold_hard_limits_even_with_mismatch_allowed(client, extra):
         assert "COLD_PLATE_" in r.json()["error"]
 
 
-def test_chunked_and_start_recheck_after_swap(client, runtime, monkeypatch):
+@pytest.mark.parametrize("bed", ["textured_plate", "eng_plate", ""])
+def test_chunked_and_start_recheck_after_swap(client, runtime, monkeypatch, bed):
     entries = []
 
     def upload(lan, path, name, **kwargs):
@@ -485,7 +521,7 @@ def test_chunked_and_start_recheck_after_swap(client, runtime, monkeypatch):
     monkeypatch.setattr(
         runtime.engine, "_dispatch_project_file_mqtt", lambda *a, **kw: {"ok": True}
     )
-    blob = sliced("textured_plate", 70, "0.01")
+    blob = sliced(bed, 70, "0.01")
     for allow in (False, True):
         client.put(PLATE, json={"plate_id": "pei"})
         init = client.post(

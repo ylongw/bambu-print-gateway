@@ -64,7 +64,9 @@
 | `cold` | 55°C | 45°C | 100°C |
 | `pei` | 70°C | 55°C | 120°C |
 
-冷打板必须使用 Supertack Plate，禁止旧 Cool Plate 和负 Z 偏置。实物板可设更低上限。换板后重新登记，`--allow-plate-mismatch` 也会执行上述限制。
+换板后请重新登记实物板。冷打板默认只接受 Supertack Plate，切片检查、上传和起印复检都会拦截其他板型或板型缺失的文件（`PLATE_MISMATCH`）。`--allow-plate-mismatch` 仅放行板组不匹配，旧 Cool Plate、负 Z 偏置和超温始终拦截。
+
+实物板可设更低温度上限。`/v1/cli/run` 的 `temp bed`、`mqtt print.set_bed_temp`、`gcode` 和 `mqtt print.gcode_line` 同样执行登记板限温。网关逐行检查 `M140` 和 `M190`，冷打板还禁止 `G29.1` 负 Z 偏置，违规返回 HTTP 422。
 
 ### 添加自定义打印板
 
@@ -97,6 +99,21 @@
 - 切片时 `--plate auto` 使用网关登记的实物板。网关离线时检查缓存中的板型和版本。显式使用 `--no-gateway-profiles` 时，冷打板传 `--plate cold` 或 `--bed "Supertack Plate"`，并按实物上限指定 `--bed-temp`。
 
 ## 客户端与 AI Agent 使用
+
+### 脚本更新
+
+响应头 `X-Gateway-Client-Sha256` 和 `X-Gateway-Slicer-Sha256` 提供脚本的 SHA-256 前 16 位。脚本发现指纹不一致时，每个进程只在 stderr 提醒一次，stdout 的 JSON 可继续解析。仅在显式运行更新命令时写入脚本，以下以客户端文件名 `p2s.py` 为例。
+
+```bash
+python3 p2s.py self-update --in-place                         # 更新当前客户端
+python3 p2s.py self-update --in-place --slicer ./p2s_slice.py  # 同时更新切片脚本
+python3 p2s_slice.py --self-update                            # 单独更新切片脚本
+python3 p2s.py self-update --dir ./tools                      # 下载脚本和指南到指定目录
+```
+
+原地更新复用网关配置，也可用客户端的 `--url` 或切片脚本的 `--gateway-url` 指定地址。下载内容须同时匹配清单和 `X-Tool-SHA256` 中的完整 SHA-256，随后逐文件原子替换。
+
+### 常用操作
 
 1. 初始化客户端配置（`~/.config/p2s-gateway/config.json`，`0600`；`auth.mode: none` 免密私网部署可直接跳过）：
    ```bash

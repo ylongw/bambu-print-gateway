@@ -18,6 +18,7 @@ _TOOL_DESCRIPTIONS: dict[str, str] = {
     "p2s_client.py": "Zero-dependency Python 3.11+ CLI client with automatic LAN/WAN routing, chunked upload, and full printer read/write.",
     "p2s_slice.py": "Headless BambuStudio CLI slicer wrapper enforcing P2S 6-template merge, zero-Brim default, and pre-upload G-code audit.",
 }
+_TOOL_HASHES: dict[str, tuple[tuple, str]] = {}
 
 
 def _render_client_with_defaults(raw_text: str, config: GatewayConfig | None) -> str:
@@ -50,6 +51,28 @@ def get_tool_content(
     text = _render_client_with_defaults(text, config)
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
     return text, digest
+
+
+def get_tool_sha256(tool_name: str, config: GatewayConfig) -> str:
+    """Keep only the most recent rendered digest per script for response headers."""
+    if tool_name not in _TOOL_DESCRIPTIONS:
+        return ""
+    path = TOOLS_DIR / tool_name
+    try:
+        stat = path.stat()
+        # ServerConfig is immutable and includes all four embedded defaults.
+        key = (
+            path, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, config.auth.mode, config.server
+        )
+        cached = _TOOL_HASHES.get(tool_name)
+        if cached and cached[0] == key:
+            return cached[1]
+        _, digest = get_tool_content(tool_name, config)
+    except (OSError, UnicodeError):
+        # Tool packaging problems must not interrupt printer control.
+        return ""
+    _TOOL_HASHES[tool_name] = (key, digest)
+    return digest
 
 
 def tools_manifest(config: GatewayConfig) -> dict[str, Any]:
@@ -143,6 +166,17 @@ curl -fsSL -X POST {url}/v1/cli/run -H 'Content-Type: application/json' \\
 
 {quickstart}
 
+### 脚本更新
+
+当本地脚本和网关响应头中的短指纹不一致时，每个进程只在 stderr 提醒一次。按需运行以下命令，原地更新会核对清单与 `X-Tool-SHA256` 的完整 SHA-256，再逐文件原子替换。
+
+```bash
+python3 p2s.py self-update --in-place
+python3 p2s.py self-update --in-place --slicer ./p2s_slice.py
+python3 p2s_slice.py --self-update
+python3 p2s.py self-update --dir ./tools  # 下载脚本和指南
+```
+
 ---
 
 ## 1. 可用打印机与服务端硬红线
@@ -152,6 +186,9 @@ curl -fsSL -X POST {url}/v1/cli/run -H 'Content-Type: application/json' \\
 {printers_rows}
 
 默认打印机：`{config.server.default_printer}`。
+
+冷打板在检查、上传和起印复检时默认只接受 Supertack Plate，其他板型或缺失板型触发 `PLATE_MISMATCH`。`--allow-plate-mismatch` 仅放行板组不匹配，旧 Cool Plate、超温和负 Z 始终拦截。
+`/v1/cli/run` 的 `temp bed`、`mqtt print.set_bed_temp` 及 `gcode`、`mqtt print.gcode_line` 中的每行 `M140` / `M190` 同样受登记板温度上限约束。冷打板禁止 `G29.1` 负 Z 偏置，违规返回 HTTP 422。
 
 ---
 

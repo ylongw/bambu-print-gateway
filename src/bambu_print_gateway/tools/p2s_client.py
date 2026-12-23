@@ -22,16 +22,20 @@ import json
 import os
 import platform
 import re
+import shlex
 import socket
 import ssl
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import zipfile
+from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlencode, urlparse
@@ -47,6 +51,35 @@ EMBEDDED_GATEWAY_URL = ""
 EMBEDDED_LAN_IP = ""
 EMBEDDED_LAN_PORT = 443
 EMBEDDED_DEFAULT_PRINTER = "p2s"
+
+_notice_lock = threading.Lock()
+_update_notified = False
+
+
+@lru_cache(maxsize=1)
+def _script_fingerprint(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+
+
+def _check_for_update(remote: str) -> None:
+    global _update_notified
+    if _update_notified or sys.stderr is None or not re.fullmatch(r"[0-9a-fA-F]{16}", remote):
+        return
+    try:
+        path = Path(__file__).resolve()
+        local = _script_fingerprint(path)
+        if local == remote.lower():
+            return
+        with _notice_lock:
+            if not _update_notified:
+                print(
+                    f"客户端有更新（本地 {local}，网关 {remote}），运行 "
+                    f"python3 {shlex.quote(str(path))} self-update --in-place",
+                    file=sys.stderr,
+                )
+                _update_notified = True
+    except (OSError, RuntimeError, ValueError):
+        pass
 
 
 class ClientError(RuntimeError):
@@ -261,6 +294,13 @@ class GatewayClient:
         self._lan_route_checker = lan_route_checker or is_physical_lan_route
         self._resolved_route: str | None = None
         self._probe_ms: float | None = None
+        self._updating = False
+
+    def _response_headers(self, response: http.client.HTTPResponse) -> dict[str, str]:
+        headers = {k.lower(): v for k, v in response.getheaders()}
+        if not self._updating:
+            _check_for_update(headers.get("x-gateway-client-sha256", ""))
+        return headers
 
     def _open_connection(self, route: str, timeout: float) -> http.client.HTTPConnection:
         scheme = self._parsed.scheme
@@ -322,6 +362,7 @@ class GatewayClient:
                 and data.get("ingress") == "lan"
             )
             if ok:
+                self._response_headers(resp)
                 self._probe_ms = round((time.monotonic() - t0) * 1000.0, 1)
             return ok
         except (OSError, http.client.HTTPException, ssl.SSLError, ValueError):
@@ -381,7 +422,7 @@ class GatewayClient:
             conn.request(method, full_path, body=body, headers=req_headers)
             resp = conn.getresponse()
             raw_bytes = resp.read()
-            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            resp_headers = self._response_headers(resp)
             return resp.status, resp_headers, raw_bytes, route
         except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
             raise ClientError(f"请求网关失败（route={route}）：{type(exc).__name__}: {exc}") from None
@@ -410,7 +451,7 @@ class GatewayClient:
         try:
             conn.request("GET", full_path, headers=req_headers)
             resp = conn.getresponse()
-            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            resp_headers = self._response_headers(resp)
             if resp.status != 200:
                 err_raw = resp.read(65536).decode("utf-8", errors="replace")
                 try:
@@ -654,35 +695,78 @@ class GatewayClient:
             "POST", f"/v1/uploads/{upload_id}/complete", timeout=240.0
         )
 
-    def self_update(self, target_dir: Path) -> dict[str, Any]:
-        manifest = self.request_json("GET", "/v1/tools/manifest.json", timeout=20.0)
-        target_dir.mkdir(parents=True, exist_ok=True)
-        updated: list[dict[str, Any]] = []
-        for tool_name, info in (manifest.get("tools") or {}).items():
-            status_code, headers, raw, _ = self.request_raw(
-                "GET", info["url"], timeout=30.0
-            )
-            if status_code != 200:
-                raise ClientError(f"拉取 {tool_name} 失败：HTTP {status_code}")
-            actual_sha = hashlib.sha256(raw).hexdigest()
-            expected_sha = str(info["sha256"]).lower()
-            header_sha = str(headers.get("x-tool-sha256") or "").lower()
-            if actual_sha != expected_sha or (header_sha and header_sha != actual_sha):
-                raise ClientError(f"{tool_name} SHA-256 校验失败，已中止更新")
-            dest = target_dir / tool_name
-            with tempfile.NamedTemporaryFile(dir=target_dir, prefix=".upd-", delete=False) as tmp:
-                tmp.write(raw)
-                tmp_path = Path(tmp.name)
-            os.chmod(tmp_path, 0o755)
-            os.replace(tmp_path, dest)
-            updated.append({"file": str(dest), "sha256": actual_sha, "bytes": len(raw)})
+    def _download_tool(self, name: str, info: dict, *, in_place: bool) -> tuple[bytes, str]:
+        url = f"/v1/tools/{name}" if in_place else info.get("url")
+        if not url:
+            raise ClientError(f"网关清单缺少 {name} 的下载地址")
+        status, headers, raw, _ = self.request_raw("GET", url, timeout=30.0)
+        if status != 200:
+            raise ClientError(f"拉取 {name} 失败：HTTP {status}")
+        actual = hashlib.sha256(raw).hexdigest()
+        expected = str(info.get("sha256", "")).lower()
+        header = headers.get("x-tool-sha256", "").lower()
+        # Older gateways may omit the header for directory downloads.
+        if actual != expected or ((in_place or header) and header != actual):
+            raise ClientError(f"{name} SHA-256 校验失败，已中止更新")
+        return raw, actual
 
-        for doc_name, doc_url in (("AGENT_GUIDE.md", "/v1/agent/guide.md"), ("SKILL.md", "/v1/agent/skill.md")):
-            status_code, _, raw, _ = self.request_raw("GET", doc_url, timeout=20.0)
-            if status_code == 200:
-                dest = target_dir / doc_name
-                dest.write_bytes(raw)
-                updated.append({"file": str(dest), "bytes": len(raw)})
+    def self_update(
+        self, target_dir: Path, *, in_place: bool = False, slicer: Path | None = None
+    ) -> dict[str, Any]:
+        self._updating = True
+        try:
+            manifest = self.request_json("GET", "/v1/tools/manifest.json", timeout=20.0)
+            tools = manifest.get("tools") if isinstance(manifest, dict) else None
+            if not isinstance(tools, dict):
+                raise ClientError("网关工具清单无效")
+            if in_place:
+                targets = {"p2s_client.py": Path(__file__).resolve()}
+                if slicer is not None:
+                    path = slicer.expanduser().resolve()
+                    if path == targets["p2s_client.py"] or path.is_dir():
+                        raise ClientError("--slicer 需要指定独立的切片脚本路径")
+                    targets["p2s_slice.py"] = path
+            else:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                targets = {name: target_dir / name for name in tools}
+
+            updated: list[dict[str, Any]] = []
+            with ExitStack() as cleanup:
+                staged = []
+                for name, dest in targets.items():
+                    info = tools.get(name)
+                    if not isinstance(info, dict) or Path(name).name != name or name == "..":
+                        raise ClientError(f"网关工具清单条目无效：{name}")
+                    raw, digest = self._download_tool(name, info, in_place=in_place)
+                    mode = dest.stat().st_mode & 0o777 if in_place and dest.exists() else 0o755
+                    with tempfile.NamedTemporaryFile(
+                        dir=dest.parent, prefix=".upd-", delete=False
+                    ) as tmp:
+                        tmp_path = Path(tmp.name)
+                        cleanup.callback(tmp_path.unlink, missing_ok=True)
+                        tmp.write(raw)
+                    tmp_path.chmod(mode)
+                    staged.append((tmp_path, dest))
+                    updated.append({"file": str(dest), "sha256": digest, "bytes": len(raw)})
+
+                # Verify and stage every requested script before replacing the first one.
+                for tmp_path, dest in staged:
+                    os.replace(tmp_path, dest)
+
+            if not in_place:
+                for doc_name, doc_url in (
+                    ("AGENT_GUIDE.md", "/v1/agent/guide.md"),
+                    ("SKILL.md", "/v1/agent/skill.md"),
+                ):
+                    status, _, raw, _ = self.request_raw("GET", doc_url, timeout=20.0)
+                    if status == 200:
+                        dest = target_dir / doc_name
+                        dest.write_bytes(raw)
+                        updated.append({"file": str(dest), "bytes": len(raw)})
+        except OSError as exc:
+            raise ClientError(f"写入更新失败：{exc}") from exc
+        finally:
+            self._updating = False
 
         return {
             "ok": True,
@@ -1062,17 +1146,22 @@ def build_parser() -> argparse.ArgumentParser:
     subs.add_parser("skill", help="Print the gateway-hosted SKILL.md")
 
     upd = subs.add_parser("self-update", help="Download and SHA-256 verify tools & guides from gateway")
-    upd.add_argument(
+    destination = upd.add_mutually_exclusive_group()
+    destination.add_argument(
         "--dir",
         default=str(Path.home() / ".local" / "share" / "p2s-gateway"),
         help="Target directory to write updated scripts and docs",
     )
+    destination.add_argument("--in-place", action="store_true", help="Replace this client script")
+    upd.add_argument("--slicer", type=Path, help="Also replace this slicer script with --in-place")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "self-update" and args.slicer is not None and not args.in_place:
+        parser.error("--slicer 需要配合 --in-place 使用")
     try:
         if args.command == "init":
             print(json.dumps(init_client_config(args.config), indent=2, ensure_ascii=False))
@@ -1657,7 +1746,9 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(raw.decode("utf-8"))
             return 0
         elif args.command == "self-update":
-            res = client.self_update(Path(args.dir).expanduser())
+            res = client.self_update(
+                Path(args.dir).expanduser(), in_place=args.in_place, slicer=args.slicer
+            )
         else:
             raise ClientError(f"未知子命令：{args.command}")
 

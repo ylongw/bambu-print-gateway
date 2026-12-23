@@ -41,6 +41,7 @@ from .services.schedules_ops import ScheduleEngineMixin
 from .services.storage_ops import StorageEngineMixin
 from .slice_audit import SliceAuditError, audit_gcode_3mf, plate_failures
 from .state import GatewayStateStore, PrinterBusyError, PrinterLockManager
+from .tools.p2s_slice import AuditError, scan_bed_command
 from .tunnel_storage import (
     delete_storage_entry,  # noqa: F401 (used via _eng() by StorageEngineMixin)
     fetch_model_archive_members,  # noqa: F401 (used via _eng() by StorageEngineMixin)
@@ -147,6 +148,51 @@ def _build_safe_parser() -> argparse.ArgumentParser:
         sub.error = _raise_error.__get__(sub)
     parser._no_exit_exc = _NoExitError  # type: ignore[attr-defined]
     return parser
+
+
+def _check_cli_plate_safety(parsed: argparse.Namespace, active_plate: dict[str, Any]) -> None:
+    temperature = None
+    code = ""
+    if parsed.command == "temp" and parsed.target == "bed":
+        temperature = parsed.temperature
+    elif parsed.command == "gcode":
+        code = parsed.code
+    elif parsed.command == "mqtt" and parsed.name in ("print.set_bed_temp", "print.gcode_line"):
+        try:
+            params = json.loads(parsed.params)
+        except (ValueError, RecursionError):
+            raise GatewayError("MQTT 参数必须为 JSON 对象", code="INVALID_ARGS") from None
+        if not isinstance(params, dict):
+            raise GatewayError("MQTT 参数必须为 JSON 对象", code="INVALID_ARGS")
+        if parsed.name == "print.set_bed_temp":
+            temperature = params.get("temp")
+            if type(temperature) is not int:
+                raise GatewayError("热床参数 temp 必须为整数", code="INVALID_ARGS")
+        else:
+            code = params.get("param")
+            if not isinstance(code, str):
+                raise GatewayError("G-code 参数 param 必须为字符串", code="INVALID_ARGS")
+    else:
+        return
+
+    cold = active_plate["plate_group"] == "cold"
+    limit = int(active_plate.get("max_bed_temp_c", 100 if cold else 120))
+    profile: dict[str, Any] = {}
+    if code:
+        try:
+            for line in code.splitlines():
+                scan_bed_command(line.strip(), profile)
+        except AuditError as exc:
+            raise GatewayError(str(exc), status_code=422, code="INVALID_ARGS") from None
+        temperature = profile.get("emitted_bed_temp_c")
+    if temperature is not None and temperature > limit:
+        raise GatewayError(
+            f"热床温度超过登记板上限 {limit}°C",
+            status_code=422,
+            code="COLD_PLATE_TEMP_EXCEEDED" if cold else "PLATE_TEMP_EXCEEDED",
+        )
+    if cold and profile.get("negative_z_detected"):
+        raise GatewayError("冷打板禁止负 Z 偏置", status_code=422, code="COLD_PLATE_NEGATIVE_Z")
 
 
 def describe_cli_capabilities(config: GatewayConfig) -> dict[str, Any]:
@@ -1433,8 +1479,10 @@ class GatewayEngine(
 
         try:
             with self.locks.acquire(printer.name, user, f"cli:{cmd}"):
-                if expected_plate_id and self.get_active_plate(printer.name)["plate_id"] != expected_plate_id:
+                active_plate = self.get_active_plate(printer.name)
+                if expected_plate_id and active_plate["plate_id"] != expected_plate_id:
                     raise GatewayError("登记板已变更", status_code=409, code="PLATE_CHANGED")
+                _check_cli_plate_safety(parsed, active_plate)
                 if cmd in _ACTIVE_JOB_DISRUPTIVE_COMMANDS:
                     self._check_other_owner_guard(
                         printer, user=user, force_owner_override=force_owner_override

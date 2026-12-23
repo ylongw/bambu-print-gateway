@@ -7,10 +7,11 @@ import hashlib
 import json
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from bambu_print_gateway import engine as engine_mod
-from bambu_print_gateway.app import create_app
+from bambu_print_gateway.app import GatewayRuntime, create_app
 
 from .conftest import (
     ALICE_TOKEN,
@@ -284,6 +285,93 @@ def test_chunked_upload_end_to_end(runtime_pair, tmp_path: Path, monkeypatch):
     assert done.json()["storage"] == "external"
     assert done.json()["remote_name"].startswith("gw-bob-")
     assert captured_storage == ["external"]
+
+
+@pytest.fixture
+def plate_cli(make_config, custom_profiles_file, monkeypatch):
+    runtime = GatewayRuntime.from_config(
+        make_config(cf_enabled=False, profiles_file=custom_profiles_file)
+    )
+    client = TestClient(create_app(runtime), headers=_auth(ALICE_TOKEN))
+    dispatched = []
+    get_plate = runtime.engine.get_active_plate
+
+    def locked_plate(printer):
+        holder = runtime.locks.current_holder(printer)
+        assert holder and holder["action"].startswith("cli:")
+        return get_plate(printer)
+
+    def run(plate, argv):
+        assert client.put("/v1/printer/plate", json={"plate_id": plate}).is_success
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime.engine, "get_active_plate", locked_plate)
+            patch.setattr(
+                engine_mod.bambu_cli, "dispatch", lambda config, args: dispatched.append(args)
+            )
+            dispatched.clear()
+            response = client.post("/v1/cli/run", json={"argv": argv, "execute": True})
+        assert len(dispatched) == (1 if response.is_success else 0)
+        assert runtime.locks.current_holder("p2s") is None
+        return response
+
+    return run
+
+
+@pytest.mark.parametrize(
+    "plate,limit,error",
+    [
+        ("cold", 100, "COLD_PLATE_TEMP_EXCEEDED"),
+        ("custom_cold_b", 65, "COLD_PLATE_TEMP_EXCEEDED"),
+        ("pei", 120, "PLATE_TEMP_EXCEEDED"),
+    ],
+)
+def test_cli_enforces_registered_limit_before_dispatch(plate_cli, plate, limit, error):
+    multiline = f"G28\n M190 S{limit + 1}\nM190 S0"
+    for argv in (
+        ["temp", "bed", str(limit + 1)],
+        ["mqtt", "print.set_bed_temp", "--params", json.dumps({"temp": limit + 1})],
+        ["gcode", f"M104 S220\n  m140 S{limit}.5 ; heat\nM140 S0"],
+        ["gcode", f"M190S{limit + 1}"],
+        ["mqtt", "print.gcode_line", "--params", json.dumps({"param": f"M140 S{limit + 1}"})],
+        ["mqtt", "print.gcode_line", "--params", json.dumps({"param": multiline})],
+    ):
+        result = plate_cli(plate, argv)
+        assert result.status_code == 422 and result.json()["code"] == error
+
+
+def test_cli_negative_z_is_sticky_and_cold_only(plate_cli):
+    code = "G28\n  g29.1 Z-0.01\nG29.1 Z0.03"
+    for argv in (
+        ["gcode", code],
+        ["mqtt", "print.gcode_line", "--params", json.dumps({"param": code})],
+    ):
+        result = plate_cli("cold", argv)
+        assert result.status_code == 422 and result.json()["code"] == "COLD_PLATE_NEGATIVE_Z"
+        assert plate_cli("pei", argv).status_code == 200
+
+
+def test_cli_allows_cooling_limit_nozzle_and_comments(plate_cli):
+    for argv in (
+        ["temp", "bed", "0"],
+        ["temp", "bed", "65"],
+        ["temp", "nozzle", "250"],
+        ["mqtt", "print.set_bed_temp", "--params", '{"temp": 0}'],
+        ["mqtt", "print.set_bed_temp", "--params", '{"temp": 65}'],
+        ["gcode", "M190 S65 ; M140 S120\n; G29.1 Z-0.1\nG29.1 Z0\nM140 S0"],
+        ["mqtt", "print.gcode_line", "--params", '{"param": "M104 S250"}'],
+    ):
+        assert plate_cli("custom_cold_b", argv).status_code == 200
+
+
+def test_cli_invalid_mqtt_plate_commands_are_rejected_before_dispatch(plate_cli):
+    for command, params in (
+        ("print.set_bed_temp", "{"),
+        ("print.set_bed_temp", '{"bed_temp": 110}'),
+        ("print.gcode_line", "[]"),
+        ("print.gcode_line", '{"param": 123}'),
+    ):
+        result = plate_cli("cold", ["mqtt", command, "--params", params])
+        assert result.status_code == 400 and result.json()["code"] == "INVALID_ARGS"
 
 
 def test_cli_reflection_bridge_policy_and_locking(runtime_pair, monkeypatch):
