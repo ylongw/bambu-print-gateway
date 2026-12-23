@@ -1,0 +1,102 @@
+# Example configuration for bambu-print-gateway.
+# Copy to config.yaml (chmod 0600) outside git and replace all placeholder values.
+# NEVER commit real serial numbers, access codes, LAN IPs, domains, or tokens.
+
+server:
+  # Public hostname shared by LAN reverse proxy (Caddy/Nginx) and WAN tunnel (Cloudflare).
+  public_url: "https://p2s.example.com"
+  lan_hint_ip: null  # Optional private IPv4 of your LAN reverse proxy.
+  lan_hint_port: 443
+  # Bind loopback only so external traffic MUST enter through Caddy (LAN) or cloudflared (WAN).
+  lan_listen: "127.0.0.1:18090"
+  wan_listen: "127.0.0.1:18091"
+  # Directory inside container for state DB, JSONL audit logs, and temp chunked uploads.
+  state_dir: "/var/lib/bambu-print-gateway"
+  # Optional. Copy profiles.example.yaml to profiles.yaml beside config.yaml.
+  # In Docker, also enable the read-only volume in docker-compose.yml.
+  # profiles_file: "profiles.yaml"
+  max_upload_mib: 200
+  chunk_size_mib: 20
+  upload_session_ttl_seconds: 1800
+  default_printer: "p2s"
+
+cloudflare_access:
+  # When enabled, the WAN listener (18091) requires a cryptographically verified
+  # Cf-Access-Jwt-Assertion header in addition to the user's Bearer token.
+  enabled: false
+  # e.g. "your-team.cloudflareaccess.com"
+  team_domain: ""
+  # Application Audience (AUD) tag from Cloudflare Zero Trust Access.
+  aud: ""
+  jwks_cache_seconds: 3600
+
+# Authentication mode:
+# - "token": require per-user Bearer tokens (recommended for public-facing tunnels).
+# - "none": trust callers on a network-isolated LAN or private VPN.
+auth:
+  mode: "token"
+
+# Equal-privilege per-user Bearer tokens (stored ONLY as SHA-256 hex digests).
+# Optional when auth.mode is "none". Generate with: python3 scripts/hash_token.py
+users:
+  alice:
+    token_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+  bob:
+    token_sha256: "1111111111111111111111111111111111111111111111111111111111111111"
+
+policy:
+  # Hard-blocked CLI commands / MQTT prefixes for all users (protects LAN developer mode
+  # and prevents /v1/cli/run from bypassing start_job safety checks).
+  blocked_commands:
+    - "config"
+    - "discover"
+    - "upload"
+    - "download"
+    - "camera-snapshot"
+    - "project-member"
+    - "print"
+  blocked_mqtt_prefixes:
+    - "upgrade."
+    - "system.get_access_code"
+  # HMS / print_error codes silently filtered out as non-actionable noise
+  # (default ignores missing-MicroSD-card warning 0500_0100_0003_0007; set [] to disable).
+  ignored_hms_codes:
+    - "0500_0100_0003_0007"
+  # Protect an active print job from being accidentally interrupted by another user
+  # unless the caller explicitly passes force_owner_override=true.
+  protect_other_owner_active_job: true
+  # When the printer reports FINISH, require bed_cleared_confirmed=true before starting
+  # a new print to prevent head crashes into unremoved parts.
+  require_bed_cleared_on_finish: true
+
+printers:
+  p2s:
+    host: "10.0.0.10"  # Example only. Replace with the printer's RFC 1918 IPv4.
+    serial: "01P00A000000000"
+    access_code: "00000000"
+    model: "p2s"
+    bed_size_mm: 256.0
+    # Optional per-printer slice safety rules enforced on upload & inspect:
+    enforce_p2s_templates: true
+    forbid_brim_by_default: true
+    # "external" (USB/udisk via TCP 6000 on P2S/H2/X2 — avoids 8-file eMMC ring eviction)
+    # or "internal" (eMMC). Callers can override per request with --storage.
+    default_storage: "external"
+    default_plate: "cold"  # cold, pei, or a physical plate ID from profiles.yaml
+    # Optional HTTP JPEG frame endpoint (e.g., co-located go2rtc) used by Print Recorder
+    # and auto snapshots without opening extra RTSPS connections to the printer :322 port.
+    snapshot_url: "http://go2rtc:1984/api/frame.jpeg?src=p2s"
+
+# Built-in print black-box recorder (passive read-only MQTT + go2rtc keyframe snapshots)
+recorder:
+  enabled: true
+  max_normal_runs: 50
+  max_abnormal_runs: 30
+  # Optional disk budget in MiB for recordings/ (oldest unpinned normal runs evicted first).
+  max_total_mib: 2048
+  telemetry_interval_seconds: 120
+  milestone_percents: [20, 40, 60, 80]
+  capture_layer1: true
+  capture_layer5: true
+  snapshot_timeout_seconds: 8.0
+  max_error_frames_per_run: 10

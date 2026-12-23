@@ -1,0 +1,185 @@
+version: "1.0"
+machine_preset: Bambu Lab P2S 0.4 nozzle
+process_presets:
+  "0.20": 0.20mm Standard @BBL P2S
+  "0.16": 0.16mm Standard @BBL P2S
+  "0.12": 0.12mm High Quality @BBL P2S
+common_process:
+  brim_type: no_brim
+  brim_width: "0"
+  sparse_infill_pattern: gyroid
+  reduce_crossing_wall: "1"
+
+plates:
+  cold:
+    label: Cold / Supertack Plate
+    plate_group: cold
+    max_bed_temp_c: 100
+    care_notes:
+      - "冷却后取件，按板材厂商说明清洁，避免硬物刮伤涂层"
+  pei:
+    label: Textured PEI Plate
+    plate_group: pei
+    care_notes: ["常规温水+洗洁精除油"]
+
+plate_groups:
+  pei:
+    status: official_baseline
+    evidence: []
+    bed_type: Textured PEI Plate
+    bed_temp_key: textured_plate_temp
+    max_bed_temp_c: 120
+    bed_temps_by_family: {PETG: 70, PLA: 55}
+    process_overrides:
+      elefant_foot_compensation: "0.15"
+    recommended_marker_detector: true
+  cold:
+    status: calibrated
+    evidence: [cold-plate-55c, first-layer-flow]
+    bed_type: Supertack Plate
+    bed_temp_key: supertack_plate_temp
+    max_bed_temp_c: 100
+    bed_temps_by_family: {PETG: 55, PLA: 45}
+    bed_temp_presets:
+      winter: {PETG: 55, PLA: 45}
+      summer: {PETG: 45, PLA: 35}
+    process_overrides:
+      only_one_wall_first_layer: "1"
+      initial_layer_speed: ["30", "30", "30"]
+      initial_layer_infill_speed: ["35", "35", "35"]
+      bottom_surface_pattern: monotonic
+      elefant_foot_compensation: "0.15"
+      initial_layer_flow_ratio: "1.04"
+    provisional_fields: []
+    provisional_note: "首层流量比 {ratio} 待验证"
+    notes: ["冷打板使用 Supertack Plate，禁止旧 Cool Plate 和负 Z 偏置。"]
+    recommended_marker_detector: false
+
+filaments:
+  petg-matte:
+    aliases: [petg_matte, gfg03]
+    status: calibrated
+    family: PETG
+    filament_id: GFG03
+    base_preset: Bambu PETG Matte @BBL P2S 0.4 nozzle
+    evidence: [flow-calibration, temp-tower, retraction-mesh, dimensional-fit, top-surface, cold-plate-55c]
+    filament_overrides:
+      nozzle_temperature: ["245", "245", "245"]
+      nozzle_temperature_initial_layer: ["245", "245", "245"]
+      filament_flow_ratio: ["0.97", "0.97", "0.97"]
+      filament_retraction_length: ["0.4", "0.4", "0.4"]
+      filament_wipe: ["1", "1", "1"]
+      filament_wipe_distance: ["0.5", "0.5", "0.5"]
+      fan_min_speed: ["35"]
+      fan_max_speed: ["45"]
+      overhang_fan_speed: ["60"]
+      overhang_fan_threshold: ["25%"]
+      pre_start_fan_time: ["0"]
+      close_fan_the_first_x_layers: ["3"]
+      additional_cooling_fan_speed: ["0"]
+      temperature_vitrification: ["70"]
+    drying_hint: "65°C 烘 8h，AMS 湿度 <15% RH（常规 <20%）"
+    flow_cali_recommended: true
+  petg-basic:
+    aliases: [petg, petg_basic, gfg00]
+    status: official_baseline
+    family: PETG
+    filament_id: GFG00
+    base_preset: Bambu PETG Basic @BBL P2S 0.4 nozzle
+    evidence: []
+    filament_overrides:
+      additional_cooling_fan_speed: ["0"]
+      pre_start_fan_time: ["0"]
+  petg-hf:
+    aliases: [petg_hf, gfg02]
+    status: official_baseline
+    family: PETG
+    filament_id: GFG02
+    base_preset: Bambu PETG HF @BBL P2S 0.4 nozzle
+    evidence: []
+    filament_overrides:
+      additional_cooling_fan_speed: ["0"]
+      pre_start_fan_time: ["0"]
+  pla-basic:
+    aliases: [pla, pla_basic, gfa00]
+    status: official_baseline
+    family: PLA
+    filament_id: GFA00
+    base_preset: Bambu PLA Basic @BBL P2S
+    evidence: []
+    filament_overrides: {}
+  pla-matte:
+    aliases: [pla_matte, gfa01]
+    status: official_baseline
+    family: PLA
+    filament_id: GFA01
+    base_preset: Bambu PLA Matte @BBL P2S
+    evidence: []
+    filament_overrides: {}
+
+scenarios:
+  structural:
+    status: calibrated
+    base_process: 0.20mm Standard @BBL P2S
+    calibrated_for_filaments: [petg-matte]
+    evidence: [dimensional-fit, top-surface]
+    process_overrides:
+      wall_generator: arachne
+      wall_loops: "3"
+      outer_wall_line_width: "0.42"
+      inner_wall_line_width: "0.45"
+      outer_wall_speed: ["80", "80", "80"]
+      inner_wall_speed: ["100", "100", "100"]
+      outer_wall_acceleration: ["2500", "2500", "2500"]
+      inner_wall_acceleration: ["4000", "4000", "4000"]
+      top_surface_pattern: monotonic
+      bottom_surface_pattern: monotonic
+      infill_wall_overlap: "35%"
+      sparse_infill_pattern: gyroid
+      sparse_infill_density: "15%"
+      reduce_crossing_wall: "1"
+      xy_contour_compensation: "0"
+      xy_hole_compensation: "0"
+      seam_position: aligned
+      resolution: "0.025"
+      overhang_speed_classic: "1"
+      overhang_2_4_speed: ["45", "45", "45"]
+      overhang_3_4_speed: ["30", "30", "30"]
+      overhang_4_4_speed: ["15", "15", "15"]
+  dense_mesh:
+    status: calibrated
+    extends: structural
+    base_process: 0.16mm Standard @BBL P2S
+    calibrated_for_filaments: [petg-matte]
+    evidence: [retraction-mesh, overhang-cooling]
+    process_overrides:
+      outer_wall_speed: ["60", "60", "60"]
+      inner_wall_speed: ["65", "65", "65"]
+    filament_overrides:
+      overhang_fan_threshold: ["50%"]
+  fine:
+    status: experimental
+    extends: structural
+    base_process: 0.12mm High Quality @BBL P2S
+    calibrated_for_filaments: [petg-matte]
+    evidence: [fine-detail]
+    process_overrides:
+      outer_wall_line_width: "0.46"
+      outer_wall_speed: ["55", "55", "55"]
+      inner_wall_speed: ["70", "70", "70"]
+
+tolerances:
+  petg-matte:
+    status: calibrated
+    evidence: [dimensional-fit, hole-clearance]
+    xy_shrinkage_pct: 0.18
+    xy_measurement: "60×30 → 59.90×29.94 mm"
+    xy_contour_compensation: 0
+    xy_hole_compensation: 0
+    vertical_hole_shrink_mm: [0.12, 0.15]
+    horizontal_hole_rule: "45° teardrop top"
+    magnet_12x3_press_fit_mm: {diameter: 12.20, depth: 3.20, glue_fit_diameter: 12.30}
+    m2_machine_screw_pilot_mm: {firm: 1.75, easy: 1.80}
+    open_slot_clearance_per_side_mm: {smooth_slide: "0.05-0.08", snug: "0.00 or flex_rib"}
+    overhang_min_deg_020: {cosmetic: 45, functional: 40}
+    vent_bridge_closure: staggered

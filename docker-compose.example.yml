@@ -1,0 +1,53 @@
+# Example hardened Docker Compose deployment (copy to docker-compose.yml outside git).
+#
+# Notes:
+# 1. Inside the container, set server.lan_listen: "0.0.0.0:18090" and
+#    server.wan_listen: "0.0.0.0:18091"; host port bindings below restrict exposure
+#    strictly to host loopback 127.0.0.1 so only local Caddy (LAN) and cloudflared (WAN)
+#    can reach the gateway.
+# 2. INSTALL_CAMERA: keep "0" (default, lean image ~150 MiB smaller) when using a
+#    co-located go2rtc HTTP snapshot endpoint (`printers.<name>.snapshot_url`).
+#    Set "1" only if you need direct RTSPS decoding via PyAV/Pillow without go2rtc.
+# 3. Ownership: ensure `./data` is writable by `user` (10001:10001 by default, or change
+#    `user` to match your host UID:GID) and `config.yaml` is readable (`chmod 600`).
+# 4. TMPDIR points into the persistent `./data/uploads/.tmp` volume so large multipart
+#    uploads never hit the 64 MiB `/tmp` tmpfs ceiling.
+
+services:
+  bambu-print-gateway:
+    build:
+      context: .
+      args:
+        BAMBU_LAN_CLI_SPEC: "${BAMBU_LAN_CLI_SPEC:-bambu-lan-cli>=0.1.0}"
+        INSTALL_CAMERA: "0"
+    image: local/bambu-print-gateway:0.1.0
+    container_name: bambu-print-gateway
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: "0.75"
+    pids_limit: 128
+    ports:
+      - "127.0.0.1:18090:18090"
+      - "127.0.0.1:18091:18091"
+    volumes:
+      - ./config.yaml:/config/config.yaml:ro
+      # Enable when server.profiles_file is set to profiles.yaml.
+      # - ./profiles.yaml:/config/profiles.yaml:ro
+      - ./data:/var/lib/bambu-print-gateway:rw
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    environment:
+      BAMBU_GATEWAY_CONFIG: /config/config.yaml
+      BAMBU_GATEWAY_LOG_LEVEL: info
+      TMPDIR: /var/lib/bambu-print-gateway/uploads/.tmp
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

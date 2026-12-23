@@ -1,0 +1,10 @@
+# Copy to .privacy-audit.local.yaml and replace these examples with private rules.
+# Use single quotes to preserve regex backslashes.
+patterns:
+  - name: real_domain_leak
+    regex: '\bprivate\.example\.com\b'
+    ignore_case: true
+  - name: real_serial_leak
+    regex: '\b01P00A000000002\b'
+  - name: real_home_lan_ip
+    regex: '\b192\.0\.2\.(?:10|20)\b'

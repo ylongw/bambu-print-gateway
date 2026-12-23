@@ -1,0 +1,42 @@
+# Copy to profiles.yaml. Only include fields you want to change.
+# Each physical plate inherits the bed type and safety rules of its group.
+plates:
+  vendor_cold_plate_a:
+    label: "Cold Plate A"
+    plate_group: cold
+    max_bed_temp_c: 80
+    care_notes:
+      - "冷却后取件，使用厂商指定的清洁方法"
+  custom_cold_b:
+    label: "Cold Plate B"
+    plate_group: cold
+    care_notes: ["避免金属刮铲"]
+
+plate_groups:
+  cold:
+    # Active temperatures. Presets below are references for manual selection.
+    bed_temps_by_family: {PETG: 55, PLA: 45}
+    bed_temp_presets:
+      summer: {PETG: 48, PLA: 38}
+    process_overrides:
+      initial_layer_flow_ratio: "1.04"
+
+# Optional examples. Enable only after calibrating your own material.
+# filaments:
+#   custom-petg:
+#     status: calibrated
+#     family: PETG
+#     filament_id: GFG00
+#     base_preset: Bambu PETG Basic @BBL P2S 0.4 nozzle
+#     aliases: [sample-petg]
+#     evidence: [flow-calibration]
+#     filament_overrides:
+#       filament_flow_ratio: ["0.98", "0.98", "0.98"]
+# scenarios:
+#   structural:
+#     process_overrides:
+#       outer_wall_speed: ["75", "75", "75"]
+# tolerances:
+#   petg-matte:
+#     vertical_hole_shrink_mm: [0.12, 0.14]
+#     evidence: [hole-clearance]

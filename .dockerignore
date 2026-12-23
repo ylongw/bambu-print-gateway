@@ -1,0 +1,9 @@
+**
+!Dockerfile
+!pyproject.toml
+!README.md
+!LICENSE
+!wheels/.gitkeep
+!wheels/*.whl
+!src/bambu_print_gateway/**/*.py
+!src/bambu_print_gateway/profiles_defaults.yaml
