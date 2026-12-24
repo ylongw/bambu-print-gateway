@@ -46,6 +46,10 @@ def test_agent_guides_capabilities_and_tools_manifest(runtime_pair):
     assert skill.status_code == 200
     assert "name: bambu-print-gateway" in skill.text
     assert "ams-drying stop" in skill.text
+    for doc in (guide.text, skill.text):
+        assert "feedback submit --latest" in doc and "--photo" in doc
+        assert "feedback list --open" in doc and "feedback resolve" in doc
+        assert "PUT /v1/profiles/overrides" in doc and "--profile-revision" in doc
 
     caps = client.get("/v1/agent/capabilities.json", headers=headers)
     assert caps.status_code == 200

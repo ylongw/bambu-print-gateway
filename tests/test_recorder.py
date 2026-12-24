@@ -514,6 +514,199 @@ def test_full_print_lifecycle_milestones_errors_redaction_and_api(tmp_path: Path
     assert not run_dir.exists()
 
 
+@pytest.mark.parametrize("hint,previous,total", [(130, 317, 130), (0, 4, 317)])
+def test_prepare_discards_previous_counters_and_backfills_ams(tmp_path, hint, previous, total):
+    runtime = GatewayRuntime.from_config(_build_config_with_recorder(tmp_path))
+    store = runtime.engine.recording_store
+    rec = PrintRecorder(runtime.engine, store, snapshot_fetcher=lambda *_: FAKE_JPEG)
+    runtime.state.record_upload(
+        printer="p2s",
+        remote_name="quality.gcode.3mf",
+        owner="tester",
+        sha256="0" * 64,
+        file_bytes=4096,
+        audit={"layers": hint},
+    )
+
+    def report(state, layer, count, progress, tray="255"):
+        rec.ingest_mqtt_payload(
+            "p2s",
+            _sample_mqtt(
+                subtask_name="quality",
+                gcode_state=state,
+                layer_num=layer,
+                total_layer_num=count,
+                mc_percent=progress,
+                tray_now=tray,
+            ),
+        )
+
+    report("PREPARE", previous, previous, 0)
+    report("PREPARE", previous, previous, 0)
+    run_id = store.list_runs()[0][0]["run_id"]
+    initial = store.get_run(run_id, include_telemetry=True)
+    assert initial["events"][0]["type"] == "run_start"
+    assert initial["events"][0]["layer"] == initial["telemetry"][0]["layer"] == 0
+    frame = initial["recording"]["frames"][0]
+    assert (frame["filename"], frame["layer"], frame["total_layers"]) == (
+        "00_pre_start.jpg",
+        0,
+        hint,
+    )
+    rec.ingest_mqtt_payload("p2s", {"print": {"gcode_state": "RUNNING"}})
+    report("RUNNING", previous, previous, 0)
+    if previous > total:
+        report("RUNNING", previous, total, 3)
+    pending = store.get_run(run_id)["recording"]
+    assert pending["final_layer"] == 0 and len(pending["frames"]) == 1
+    report("RUNNING", 1, total, 0, "2")
+    report("RUNNING", 2, total, 1, "254")
+    report("RUNNING", 5, total, 2)
+    report("FINISH", total, total, 100)
+    result = store.get_run(run_id)["recording"]
+    assert result["final_layer"] == result["total_layers"] == total
+    assert [f["layer"] for f in result["frames"]] == [0, 2, 5, total]
+    ams = result["start_ams"]
+    assert (ams["active_slot"], ams["active_slot_num"], ams["active_unit"]) == ("A3", 3, "A")
+    assert ams["active_tray"]["filament_id"] == "GFG03"
+    summary = store.list_runs()[0][0]["summary"]
+    assert summary["active_slot"] == "A3" and summary["active_tray"] == ams["active_tray"]
+    case = store.render_case_markdown(run_id)
+    assert "槽位 A3" in case and "GFG03" in case and "SECRET-UUID" not in case
+
+
+def test_running_deltas_correct_late_total_and_tray(tmp_path):
+    runtime = GatewayRuntime.from_config(_build_config_with_recorder(tmp_path))
+    store = runtime.engine.recording_store
+    rec = PrintRecorder(runtime.engine, store, snapshot_fetcher=lambda *_: FAKE_JPEG)
+    rec.ingest_mqtt_payload(
+        "p2s",
+        _sample_mqtt(
+            gcode_state="PREPARE",
+            layer_num=4,
+            total_layer_num=4,
+            mc_percent=0,
+            tray_now="255",
+        ),
+    )
+    rec.ingest_mqtt_payload(
+        "p2s",
+        {
+            "gcode_state": "RUNNING",
+            "layer_num": 1,
+            "total_layer_num": 4,
+            "ams": {"tray_now": "2", "ams": []},
+        },
+    )
+    rec.ingest_mqtt_payload("p2s", {"layer_num": 2})
+    rec.ingest_mqtt_payload("p2s", {"total_layer_num": 317, "ams": _sample_mqtt()["print"]["ams"]})
+    run = store.list_runs()[0][0]
+    assert run["total_layers"] == 317 and run["final_layer"] == 2
+    assert run["summary"]["active_tray"]["filament_id"] == "GFG03"
+
+
+def test_boot_finish_discards_legacy_layer_high_water_mark(tmp_path):
+    runtime = GatewayRuntime.from_config(_build_config_with_recorder(tmp_path))
+    store = runtime.engine.recording_store
+    run_id = "rec_20250101_120000_abcdef"
+    store.create_run(
+        {
+            "run_id": run_id,
+            "printer": "p2s",
+            "status": "recording",
+            "started_at": "2025-01-01",
+            "task_name_clean": "sample",
+            "final_gcode_state": "RUNNING",
+            "final_layer": 317,
+            "total_layers": 130,
+            "slice_audit": {"layers": 130},
+        },
+        created_epoch=1,
+    )
+    rec = PrintRecorder(runtime.engine, store, clock=lambda: 2)
+    rec.ingest_mqtt_payload(
+        "p2s",
+        _sample_mqtt(
+            subtask_name="sample",
+            gcode_state="FINISH",
+            layer_num=130,
+            total_layer_num=130,
+            mc_percent=100,
+        ),
+    )
+    detail = store.get_run(run_id)
+    assert detail["recording"]["status"] == "finished"
+    assert detail["recording"]["final_layer"] == detail["events"][0]["layer"] == 130
+
+
+def test_unsynced_finish_and_external_spool(tmp_path):
+    runtime = GatewayRuntime.from_config(_build_config_with_recorder(tmp_path))
+    store = runtime.engine.recording_store
+    rec = PrintRecorder(runtime.engine, store, snapshot_fetcher=lambda *_: FAKE_JPEG)
+    rec.ingest_mqtt_payload(
+        "p2s",
+        _sample_mqtt(
+            gcode_state="PREPARE",
+            layer_num=317,
+            total_layer_num=317,
+            mc_percent=0,
+            tray_now="255",
+        ),
+    )
+    rec.ingest_mqtt_payload(
+        "p2s",
+        _sample_mqtt(
+            gcode_state="RUNNING",
+            layer_num=317,
+            total_layer_num=130,
+            mc_percent=0,
+            tray_now="254",
+        ),
+    )
+    rec.ingest_mqtt_payload(
+        "p2s",
+        _sample_mqtt(
+            gcode_state="FINISH",
+            layer_num=130,
+            total_layer_num=130,
+            mc_percent=100,
+        ),
+    )
+    run = store.list_runs()[0][0]
+    assert run["final_layer"] == run["total_layers"] == 130
+    assert run["summary"]["active_slot"] == "EXT"
+
+
+@pytest.mark.parametrize("override", ["nil", "", "0.4"])
+def test_case_effective_filament_values(tmp_path, override):
+    runtime = GatewayRuntime.from_config(_build_config_with_recorder(tmp_path))
+    store = runtime.engine.recording_store
+    profile = {
+        "filament_retraction_length": override,
+        "retraction_length": "0.8",
+        "filament_wipe_distance": override,
+        "wipe_distance": "1.2",
+        "infill_wall_overlap": "25%",
+        "top_surface_speed": "100",
+        "bottom_shell_layers": "6",
+    }
+    run_id = "rec_20250101_120000_abcdef"
+    store.create_run(
+        {
+            "run_id": run_id,
+            "printer": "p2s",
+            "status": "finished",
+            "started_at": "2025-01-01",
+            "slice_audit": {"process_profile": profile},
+        },
+        created_epoch=1,
+    )
+    case = store.render_case_markdown(run_id)
+    assert ("回抽=0.4" if override == "0.4" else "回抽=0.8") in case
+    assert ("擦拭=0.4" if override == "0.4" else "擦拭=1.2") in case
+    assert "填充与墙重叠=25%" in case and "顶面速度=100" in case and "底壳层数=6" in case
+
+
 def test_mid_print_attach_and_restart_resume(tmp_path: Path):
     cfg = _build_config_with_recorder(tmp_path)
     rt1 = GatewayRuntime.from_config(cfg)
@@ -677,10 +870,10 @@ def test_cli_log_export_extracts_case_bundle(tmp_path: Path, monkeypatch, capsys
         def __init__(self, *_a, **_kw):
             pass
 
-        def request_raw(self, method: str, path: str, **_kw):
-            assert method == "GET"
+        def download_to_file(self, path: str, out_path: Path, **_kw):
             assert path == f"/v1/recordings/{run_id}/bundle.zip"
-            return 200, {"x-case-folder": folder}, zip_bytes, "lan"
+            out_path.write_bytes(zip_bytes)
+            return {"case_folder": folder, "bytes": len(zip_bytes), "route": "lan"}
 
         def request_json(self, method: str, path: str, **_kw):
             if path == "/v1/recordings/health":

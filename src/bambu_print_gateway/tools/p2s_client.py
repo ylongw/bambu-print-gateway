@@ -17,12 +17,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import http.client
-import io
 import json
 import os
 import platform
 import re
 import shlex
+import shutil
 import socket
 import ssl
 import stat
@@ -85,10 +85,18 @@ def _check_for_update(remote: str) -> None:
 class ClientError(RuntimeError):
     """User-facing client error without leaking credentials."""
 
-    def __init__(self, message: str, *, code: str | None = None, hint: str | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        hint: str | None = None,
+        detail: dict[str, Any] | None = None,
+    ):
         super().__init__(message)
         self.code = code
         self.hint = hint
+        self.detail = detail
 
 
 @dataclass(frozen=True)
@@ -513,6 +521,8 @@ class GatewayClient:
             }
             if resp_headers.get("x-model-name"):
                 out["model_name"] = unquote(resp_headers["x-model-name"])
+            if resp_headers.get("x-case-folder"):
+                out["case_folder"] = resp_headers["x-case-folder"]
             if resp_headers.get("x-duration-ms") and resp_headers["x-duration-ms"].isdigit():
                 out["duration_ms"] = int(resp_headers["x-duration-ms"])
             return out
@@ -561,10 +571,12 @@ class GatewayClient:
             )
             code = parsed.get("code") or f"HTTP_{status_code}"
             hint = parsed.get("hint")
+            detail = parsed.get("detail") if isinstance(parsed.get("detail"), dict) else None
             raise ClientError(
                 f"{msg} (route={route})",
                 code=str(code),
                 hint=str(hint) if hint else None,
+                detail=detail,
             )
         if isinstance(parsed, dict):
             parsed.setdefault("route", route)
@@ -586,7 +598,7 @@ class GatewayClient:
                 f'Content-Disposition: form-data; name="{k}"\r\n\r\n'
                 f"{v}\r\n".encode()
             )
-        filename = file_path.name.replace('"', "_")
+        filename = re.sub(r'["\r\n\\]', "_", file_path.name)
         file_bytes = file_path.read_bytes()
         parts.append(
             f"--{boundary}\r\n"
@@ -605,14 +617,21 @@ class GatewayClient:
         )
 
     def inspect_file(
-        self, file_path: Path, *, printer: str, plate: int = 1, allow_brim: bool = False,
+        self,
+        file_path: Path,
+        *,
+        printer: str,
+        plate: int = 1,
+        allow_brim: bool = False,
         allow_plate_mismatch: bool = False,
+        allow_quality_warnings: bool = False,
     ) -> dict[str, Any]:
         fields = {
             "printer": printer,
             "plate": str(plate),
             "allow_brim": "true" if allow_brim else "false",
             "allow_plate_mismatch": str(allow_plate_mismatch).lower(),
+            "allow_quality_warnings": str(allow_quality_warnings).lower(),
         }
         return self._multipart_upload("/v1/projects/inspect", file_path, fields, timeout=60.0)
 
@@ -627,6 +646,7 @@ class GatewayClient:
         storage: str | None = None,
         force_chunked: bool = False,
         allow_plate_mismatch: bool = False,
+        allow_quality_warnings: bool = False,
     ) -> dict[str, Any]:
         if not file_path.is_file():
             raise ClientError(f"本地文件不存在：{file_path}")
@@ -643,6 +663,7 @@ class GatewayClient:
                 "plate": str(plate),
                 "allow_brim": "true" if allow_brim else "false",
                 "allow_plate_mismatch": str(allow_plate_mismatch).lower(),
+                "allow_quality_warnings": str(allow_quality_warnings).lower(),
             }
             if name:
                 fields["name"] = name
@@ -665,6 +686,7 @@ class GatewayClient:
             "plate": plate,
             "allow_brim": allow_brim,
             "allow_plate_mismatch": allow_plate_mismatch,
+            "allow_quality_warnings": allow_quality_warnings,
         }
         if storage:
             init_payload["storage"] = storage
@@ -790,6 +812,51 @@ def _plate_id(value: str) -> str:
     if not value.strip():
         raise argparse.ArgumentTypeError("plate_id must not be empty")
     return value.strip()
+
+
+def _export_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--out", "-o", default=".", help="Target directory or .zip file")
+    parser.add_argument("--zip", dest="as_zip", action="store_true", help="Keep the ZIP archive")
+    parser.add_argument("--force", action="store_true", help="Overwrite existing target")
+
+
+def _feedback_parser(parser: argparse.ArgumentParser) -> None:
+    actions = parser.add_subparsers(dest="feedback_action", required=True)
+    verdicts = ("pass", "minor", "major", "fail")
+    statuses = ("open", "analyzed", "resolved", "dismissed")
+    submit = actions.add_parser("submit", help="Report the quality of a recorded print")
+    run = submit.add_mutually_exclusive_group()
+    run.add_argument("--run", default="latest")
+    run.add_argument("--latest", dest="run", action="store_const", const="latest")
+    submit.add_argument("--verdict", choices=verdicts, required=True)
+    submit.add_argument("--defects", default="", help="Comma-separated defect tags")
+    submit.add_argument("--region", default="")
+    submit.add_argument("--z-mm", default="")
+    submit.add_argument("--note", default="")
+    submit.add_argument("--photo", action="append", type=Path, default=[])
+    submit.add_argument("--source-host")
+
+    listing = actions.add_parser("list")
+    status = listing.add_mutually_exclusive_group()
+    status.add_argument("--open", action="store_const", dest="status", const="open")
+    status.add_argument("--status", choices=("all", *statuses))
+    listing.set_defaults(status="all")
+    listing.add_argument("--verdict", choices=("all", *verdicts), default="all")
+    listing.add_argument("--run")
+    listing.add_argument("--limit", type=int, default=20)
+    for name in ("show", "delete", "triage", "resolve", "export"):
+        action = actions.add_parser(name)
+        action.add_argument("feedback_id")
+        if name in ("triage", "resolve"):
+            action.add_argument(
+                "--status", choices=statuses, default="resolved" if name == "resolve" else None
+            )
+            action.add_argument("--root-cause")
+            action.add_argument("--case-ref")
+            action.add_argument("--profile-revision")
+            action.add_argument("--note")
+        elif name == "export":
+            _export_flags(action)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -954,6 +1021,12 @@ def build_parser() -> argparse.ArgumentParser:
             "--allow-plate-mismatch", action="store_true",
             help="Allow a plate group mismatch. Cold plate temperature and Z limits still apply.",
         )
+    for command in (ins, up, pr):
+        command.add_argument(
+            "--allow-quality-warnings",
+            action="store_true",
+            help="Bypass Mode B toolpath/profile quality gate (hard plate/P2S red lines still apply).",
+        )
 
     for act in ("pause", "resume", "stop"):
         cp = subs.add_parser(act, help=f"{act.capitalize()} current print job")
@@ -1075,6 +1148,8 @@ def build_parser() -> argparse.ArgumentParser:
     sch_up.add_argument("file", help="Path to sliced .gcode.3mf")
     sch_up.add_argument("--name", help="Optional base name hint")
     sch_up.add_argument("--allow-brim", action="store_true")
+    sch_up.add_argument("--allow-plate-mismatch", action="store_true")
+    sch_up.add_argument("--allow-quality-warnings", action="store_true")
     sch_up.add_argument("--chunked", action="store_true")
     _add_schedule_timing_and_print_flags(sch_up, required_time=True)
 
@@ -1132,14 +1207,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Export a recording bundle (CASE.md + JSONL + keyframes) into a directory or .zip",
     )
     log_exp.add_argument("run_id", help="Recording run_id")
-    log_exp.add_argument(
-        "--out",
-        "-o",
-        default=".",
-        help="Target parent directory (or .zip file when --zip is passed)",
-    )
-    log_exp.add_argument("--zip", dest="as_zip", action="store_true", help="Save raw .zip instead of extracting")
-    log_exp.add_argument("--force", action="store_true", help="Overwrite existing target")
+    _export_flags(log_exp)
+    _feedback_parser(subs.add_parser("feedback", help="Report and triage physical print quality"))
 
     subs.add_parser("capabilities", help="Fetch dynamic upstream CLI & MQTT capability schema")
     subs.add_parser("guide", help="Print the gateway-hosted AI Agent guide")
@@ -1155,6 +1224,157 @@ def build_parser() -> argparse.ArgumentParser:
     destination.add_argument("--in-place", action="store_true", help="Replace this client script")
     upd.add_argument("--slicer", type=Path, help="Also replace this slicer script with --in-place")
     return p
+
+
+def _extract_case(archive: Path, destination: Path, *, force: bool) -> list[str]:
+    if destination.is_symlink() or (destination.exists() and not force):
+        raise ClientError("目标目录已存在或为符号链接")
+    staging = archive.parent / "case"
+    staging.mkdir()
+    files = []
+    with zipfile.ZipFile(archive) as bundle:
+        for info in bundle.infolist():
+            rel = Path(info.filename)
+            if (
+                not rel.parts
+                or rel.is_absolute()
+                or ".." in rel.parts
+                or "\\" in info.filename
+                or ":" in info.filename
+                or stat.S_ISLNK(info.external_attr >> 16)
+            ):
+                raise ClientError("复盘包包含不安全的路径")
+            if info.is_dir():
+                continue
+            target = destination / rel
+            if target.resolve() != target:
+                raise ClientError("目标路径包含符号链接")
+            temp = staging / rel
+            temp.parent.mkdir(parents=True, exist_ok=True)
+            with bundle.open(info) as src, temp.open("xb") as dst:
+                shutil.copyfileobj(src, dst)
+            files.append(info.filename)
+    if destination.exists():
+        for name in files:
+            target = destination / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(staging / name, target)
+    else:
+        staging.rename(destination)
+    return sorted(files)
+
+
+def _export_bundle(
+    client: GatewayClient, args: argparse.Namespace, resource: str, identifier: str
+) -> dict[str, Any]:
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", identifier):
+        raise ClientError("无效的导出 ID")
+    out = Path(args.out).expanduser()
+    explicit_zip = args.as_zip and out.suffix.lower() == ".zip"
+    parent = (out.parent if explicit_zip else out).resolve()
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=parent, prefix=".p2s-export-") as work:
+            archive = Path(work) / "bundle.zip"
+            result = client.download_to_file(f"/v1/{resource}/{identifier}/bundle.zip", archive)
+            folder = result.get("case_folder") or identifier
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", folder):
+                raise ClientError("复盘包目录名无效")
+            id_key = "run_id" if resource == "recordings" else "feedback_id"
+            output = {
+                "ok": True,
+                "route": result["route"],
+                id_key: identifier,
+                "bytes": result["bytes"],
+            }
+            if args.as_zip:
+                dest = out if explicit_zip else parent / f"{folder}.zip"
+                if not args.force and (dest.exists() or dest.is_symlink()):
+                    raise ClientError("目标文件已存在（加 --force 可覆盖）")
+                os.replace(archive, dest)
+                output["path"] = str(dest)
+            else:
+                dest = parent / folder
+                output["files"] = _extract_case(archive, dest, force=args.force)
+                output["dir"] = str(dest)
+            return output
+    except ClientError:
+        raise
+    except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
+        raise ClientError(f"复盘包写入失败（{type(exc).__name__}）") from None
+
+
+def _feedback_command(
+    client: GatewayClient, args: argparse.Namespace, printer: str, caller: str
+) -> dict[str, Any]:
+    action = args.feedback_action
+    if action == "list":
+        return client.request_json(
+            "GET",
+            "/v1/feedback",
+            query={
+                "printer": printer,
+                "run_id": args.run,
+                "triage_status": args.status,
+                "verdict": args.verdict,
+                "limit": args.limit,
+            },
+        )
+    if action == "submit":
+        photos = [photo.expanduser() for photo in args.photo]
+        if len(photos) > 8:
+            raise ClientError("每条反馈最多 8 张照片", code="TOO_MANY_PHOTOS")
+        for photo in photos:
+            if not photo.is_file():
+                raise ClientError("照片文件不存在")
+            if photo.stat().st_size > 10 * 1024 * 1024:
+                raise ClientError("单张照片上限 10 MiB", code="FILE_TOO_LARGE")
+        submitted = client.request_json(
+            "POST",
+            "/v1/feedback",
+            json_body={
+                "printer": printer,
+                "run_id": args.run,
+                "verdict": args.verdict,
+                "defects": [tag.strip() for tag in args.defects.split(",") if tag.strip()],
+                "region": args.region,
+                "z_mm": args.z_mm,
+                "note": args.note,
+                "source_host": args.source_host or caller,
+            },
+        )
+        feedback_id = submitted["feedback"]["feedback_id"]
+    else:
+        feedback_id = args.feedback_id
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", feedback_id):
+        raise ClientError("反馈 ID 无效")
+    path = f"/v1/feedback/{feedback_id}"
+    if action == "submit":
+        try:
+            for photo in photos:
+                client._multipart_upload(f"{path}/photos", photo, {})
+            return client.request_json("GET", path)
+        except (OSError, ClientError) as exc:
+            raise ClientError(
+                f"反馈 {feedback_id} 已创建，照片上传或详情读取失败，请用 feedback show 核对",
+                code=getattr(exc, "code", None),
+            ) from None
+    if action == "export":
+        return _export_bundle(client, args, "feedback", feedback_id)
+    if action in ("triage", "resolve"):
+        fields = {
+            "triage_status": args.status,
+            "root_cause": args.root_cause,
+            "case_ref": args.case_ref,
+            "applied_profile_revision": args.profile_revision,
+            "triage_note": args.note,
+        }
+        return client.request_json(
+            "PATCH",
+            path,
+            json_body={key: value for key, value in fields.items() if value is not None},
+        )
+    return client.request_json("DELETE" if action == "delete" else "GET", path)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1341,6 +1561,7 @@ def main(argv: list[str] | None = None) -> int:
                 plate=args.plate,
                 allow_brim=args.allow_brim,
                 allow_plate_mismatch=args.allow_plate_mismatch,
+                allow_quality_warnings=args.allow_quality_warnings,
             )
         elif args.command == "upload":
             res = client.upload_file(
@@ -1350,6 +1571,7 @@ def main(argv: list[str] | None = None) -> int:
                 plate=args.plate,
                 allow_brim=args.allow_brim,
                 allow_plate_mismatch=args.allow_plate_mismatch,
+                allow_quality_warnings=args.allow_quality_warnings,
                 storage=args.storage,
                 force_chunked=args.chunked,
             )
@@ -1383,6 +1605,7 @@ def main(argv: list[str] | None = None) -> int:
                 plate=args.plate,
                 allow_brim=args.allow_brim,
                 allow_plate_mismatch=args.allow_plate_mismatch,
+                allow_quality_warnings=args.allow_quality_warnings,
                 storage=args.storage,
                 force_chunked=args.chunked,
             )
@@ -1574,6 +1797,8 @@ def main(argv: list[str] | None = None) -> int:
                     name=args.name,
                     plate=args.plate,
                     allow_brim=args.allow_brim,
+                    allow_plate_mismatch=args.allow_plate_mismatch,
+                    allow_quality_warnings=args.allow_quality_warnings,
                     storage=args.storage,
                     force_chunked=args.chunked,
                 )
@@ -1635,6 +1860,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
             else:
                 raise ClientError(f"未知 schedule 子命令：{args.schedule_action}")
+        elif args.command == "feedback":
+            res = _feedback_command(client, args, printer, config.caller)
         elif args.command in ("log", "recordings"):
             if args.log_action == "list":
                 res = client.request_json(
@@ -1685,55 +1912,7 @@ def main(argv: list[str] | None = None) -> int:
                     query={"force": str(args.force).lower()} if args.force else None,
                 )
             elif args.log_action == "export":
-                code, headers, raw, route = client.request_raw(
-                    "GET", f"/v1/recordings/{args.run_id}/bundle.zip", timeout=60.0
-                )
-                if code != 200:
-                    raise ClientError(
-                        f"导出黑匣子失败（HTTP {code}, route={route}）：{raw.decode('utf-8', errors='replace')[:300]}"
-                    )
-                folder_name = headers.get("x-case-folder") or args.run_id
-                out_target = Path(args.out).expanduser()
-                if args.as_zip:
-                    dest_zip = (
-                        out_target
-                        if out_target.suffix.lower() == ".zip"
-                        else out_target / f"{folder_name}.zip"
-                    )
-                    _save_exclusive(dest_zip, raw, overwrite=args.force)
-                    res = {
-                        "ok": True,
-                        "route": route,
-                        "run_id": args.run_id,
-                        "path": str(dest_zip),
-                        "bytes": len(raw),
-                    }
-                else:
-                    dest_dir = out_target / folder_name
-                    if dest_dir.exists() and not args.force:
-                        raise ClientError(f"目标目录已存在：{dest_dir}（如需覆盖请传 --force）")
-                    dest_dir.mkdir(parents=True, exist_ok=True)
-                    extracted: list[str] = []
-                    with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
-                        for info in zf.infolist():
-                            rel = Path(info.filename)
-                            if rel.is_absolute() or ".." in rel.parts:
-                                continue
-                            target_f = dest_dir / rel
-                            if info.is_dir():
-                                target_f.mkdir(parents=True, exist_ok=True)
-                                continue
-                            target_f.parent.mkdir(parents=True, exist_ok=True)
-                            target_f.write_bytes(zf.read(info))
-                            extracted.append(info.filename)
-                    res = {
-                        "ok": True,
-                        "route": route,
-                        "run_id": args.run_id,
-                        "dir": str(dest_dir),
-                        "files": sorted(extracted),
-                        "bytes": len(raw),
-                    }
+                res = _export_bundle(client, args, "recordings", args.run_id)
             else:
                 raise ClientError(f"未知 log 子命令：{args.log_action}")
         elif args.command == "capabilities":
@@ -1760,6 +1939,8 @@ def main(argv: list[str] | None = None) -> int:
             err_obj["code"] = exc.code
         if exc.hint:
             err_obj["hint"] = exc.hint
+        if exc.detail:
+            err_obj["detail"] = exc.detail
         print(json.dumps(err_obj, ensure_ascii=False), file=sys.stderr)
         return 1
     except KeyboardInterrupt:

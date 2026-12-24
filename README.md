@@ -95,7 +95,8 @@
 
 - `plate_groups.cold.bed_temps_by_family` 是生效床温。`bed_temp_presets.summer` 和 `winter` 是手动切换用的参考值。可向 `PUT /v1/profiles/overrides` 发送 `{"plate_groups":{"cold":{"bed_temps_by_family":{"PETG":48,"PLA":38}}}}` 即时调整。使用 `DELETE /v1/profiles/overrides` 清除运行时覆盖，恢复部署值。
 - `filaments` 中的 PETG Matte 已标定。PETG Basic、PETG HF、PLA Basic 和 PLA Matte 使用官方基线。自定义标定耗材请填写 `status: calibrated`、`evidence` 标签列表及对应的切片预设，旧版编号字符串仍有效。
-- `scenarios` 包含 `structural`（0.20 mm）、`dense_mesh`（0.16 mm）和实验性的 `fine`（0.12 mm）。仅对工况明确列出的已标定 PETG 耗材应用专属参数。`tolerances` 提供实测尺寸参考，可通过 `profiles tolerances --filament petg-matte` 查询。
+- `scenarios` 包含 `structural`（0.20 mm）、`dense_mesh`（0.16 mm）和实验性的 `fine`（0.12 mm），默认关闭顶面单墙（`only_one_wall_top: "0"` 与 `top_one_wall_type: "not apply"` 自动同步）并收敛顶面速度、重叠率与首层关风层数。仅对工况明确列出的已标定 PETG 耗材应用专属参数。`tolerances` 提供实测尺寸参考，可通过 `profiles tolerances --filament petg-matte` 查询。
+- 网关与 `p2s_slice.py` 默认启用**模式 B 流式刀路质量门禁**：逐行扫描 G-code 几何轨迹与工艺组合（如卧放弧顶单墙碎锯齿、拱顶长跨度 `Floating vertical shell`、贴底倒角/底弧象脚悬垂、厚底高重叠及 PETG Matte 侧吹/高速顶面），命中高置信度缺陷风险时默认拦截上传（`HTTP 422 SLICE_AUDIT_FAILED`）并返回 `suggested_overrides` 与可直接粘贴重切的 `recommended_slice_args`；人工确认需放行时可显式传 `--allow-quality-warnings`。
 - 切片时 `--plate auto` 使用网关登记的实物板。网关离线时检查缓存中的板型和版本。显式使用 `--no-gateway-profiles` 时，冷打板传 `--plate cold` 或 `--bed "Supertack Plate"`，并按实物上限指定 `--bed-temp`。
 
 ## 客户端与 AI Agent 使用
@@ -157,7 +158,21 @@ python3 p2s.py self-update --dir ./tools                      # 下载脚本和�
    python3 p2s_client.py log pin rec_20250101_120000_abcdef --note "首层检查"
    python3 p2s_client.py log export rec_20250101_120000_abcdef --out ./exports
    ```
-7. 透传底层任意允许的 `bambu-lan-cli` 命令（例如设置速度、AI 检测、AMS 烘干）：
+7. 实物质量反馈
+
+   远端取件后用 `--latest` 关联所选打印机最近一盘，也可用 `--run <run_id>` 指定历史记录。评级可选 `pass`、`minor`、`major`、`fail`。每条反馈最多 8 张 JPEG、PNG 或 WebP，每张上限 10 MiB。
+
+   ```bash
+   python3 p2s_client.py feedback submit --latest --verdict minor --defects top_pinhole,infill_overlap_ridge --region 窄筋 --z-mm 4.2 --photo top.jpg --photo side.png
+   python3 p2s_client.py feedback list --open
+   python3 p2s_client.py feedback show fb_20250101_120000_abcdef
+   python3 p2s_client.py feedback export fb_20250101_120000_abcdef -o ./exports
+   python3 p2s_client.py feedback triage fb_20250101_120000_abcdef --status analyzed --note "降低顶面速度后复测"
+   ```
+
+   `pass` 自动结案，其他评级自动加星保护录像。维护者用 `CASE.md`、`feedback.json` 和 `images/feedback/` 中的实物照片核对诊断建议。参数调整由维护者确认后手动提交到 `PUT /v1/profiles/overrides`，例如 `{"scenarios":{"structural":{"process_overrides":{"top_surface_speed":["90","90","90"]}}}}`。复测通过后，将返回的 `profile_revision` 填入 `python3 p2s_client.py feedback resolve <feedback_id> --root-cause "顶面速度过高" --case-ref <案例编号> --profile-revision <版本>`。结案后可用 `log pin <run_id> --unpin` 恢复滚动清理。强制删除录像会同时删除该盘的反馈和照片。
+
+8. 透传底层任意允许的 `bambu-lan-cli` 命令（例如设置速度、AI 检测、AMS 烘干）：
    ```bash
    python3 p2s_client.py capabilities
    python3 p2s_client.py cli --execute -- speed sport

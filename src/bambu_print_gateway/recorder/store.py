@@ -29,12 +29,15 @@ class RecordingStore:
     """SQLite-indexed filesystem store for print black-box recordings."""
 
     def __init__(self, db_path: Path, recordings_root: Path):
+        from ..feedback import FeedbackStore
+
         self.db_path = db_path
         self.recordings_root = recordings_root
         self._lock = threading.Lock()
         self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.recordings_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._init_db()
+        self.feedback_store = FeedbackStore(db_path, recordings_root)
 
     def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
         return open_sqlite(self.db_path)
@@ -193,6 +196,7 @@ class RecordingStore:
             "filament_types": sa.get("filament_types") or [],
             "used_g": sa.get("used_g"),
             "active_slot": start_ams.get("active_slot"),
+            "active_tray": start_ams.get("active_tray"),
             "chamber_c_min": stats.get("chamber_c_min"),
             "chamber_c_max": stats.get("chamber_c_max"),
             "chamber_c_avg": stats.get("chamber_c_avg"),
@@ -491,6 +495,7 @@ class RecordingStore:
             return False, "NOT_FOUND"
         with self._lock:
             with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
                     "SELECT status, pinned FROM print_recordings WHERE run_id=?", (run_id,)
                 ).fetchone()
@@ -498,6 +503,11 @@ class RecordingStore:
                     return False, "NOT_FOUND"
                 if row["status"] == "recording":
                     return False, "RECORDING_ACTIVE"
+                if not force and conn.execute(
+                    "SELECT 1 FROM print_feedback WHERE run_id=? AND triage_status IN ('open','analyzed')",
+                    (run_id,),
+                ).fetchone():
+                    return False, "RECORDING_HAS_OPEN_FEEDBACK"
                 if row["pinned"] and not force:
                     return False, "RECORDING_PINNED"
                 conn.execute("DELETE FROM print_recordings WHERE run_id=?", (run_id,))
@@ -562,12 +572,20 @@ class RecordingStore:
     ) -> list[str]:
         """Evict oldest unpinned terminal recordings beyond count and optional byte budgets."""
         evict_ids: list[str] = []
+        # Pending reports remain protected even if someone manually removes the star.
+        eligible = """
+            status != 'recording' AND pinned=0 AND NOT EXISTS (
+                SELECT 1 FROM print_feedback f WHERE f.run_id=print_recordings.run_id
+                AND f.triage_status IN ('open','analyzed')
+            )
+        """
         with self._lock:
             with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
                 normal_rows = conn.execute(
-                    """
+                    f"""
                     SELECT run_id FROM print_recordings
-                    WHERE printer=? AND status != 'recording' AND pinned=0 AND abnormal=0
+                    WHERE printer=? AND {eligible} AND abnormal=0
                     ORDER BY created_epoch DESC
                     """,
                     (printer,),
@@ -576,9 +594,9 @@ class RecordingStore:
                     evict_ids.extend(str(r["run_id"]) for r in normal_rows[max_normal:])
 
                 abnormal_rows = conn.execute(
-                    """
+                    f"""
                     SELECT run_id FROM print_recordings
-                    WHERE printer=? AND status != 'recording' AND pinned=0 AND abnormal=1
+                    WHERE printer=? AND {eligible} AND abnormal=1
                     ORDER BY created_epoch DESC
                     """,
                     (printer,),
@@ -606,10 +624,11 @@ class RecordingStore:
                         total_bytes += sz
                 if total_bytes > max_total_bytes:
                     with self._connect() as conn:
+                        conn.execute("BEGIN IMMEDIATE")
                         candidates = conn.execute(
-                            """
+                            f"""
                             SELECT run_id FROM print_recordings
-                            WHERE status != 'recording' AND pinned=0
+                            WHERE {eligible}
                             ORDER BY abnormal ASC, created_epoch ASC
                             """
                         ).fetchall()

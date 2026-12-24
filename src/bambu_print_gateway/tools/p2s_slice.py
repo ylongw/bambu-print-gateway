@@ -224,6 +224,495 @@ def plate_failures(
     return failures
 
 
+_GCODE_NUM = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
+_GCODE_MOVE_RE = re.compile(r"^G[0123]\s+([^;]+)")
+_GCODE_X_RE = re.compile(rf"(?:^|\s)X({_GCODE_NUM})")
+_GCODE_Y_RE = re.compile(rf"(?:^|\s)Y({_GCODE_NUM})")
+_GCODE_F_RE = re.compile(rf"(?:^|\s)F({_GCODE_NUM})")
+_GCODE_E_POS_RE = re.compile(
+    r"(?:^|\s)E\+?(?:0*\.[0-9]*[1-9][0-9]*|[1-9][0-9]*(?:\.[0-9]*)?)"
+)
+_GCODE_FAN_S_RE = re.compile(rf"(?:P0\s+)?S({_GCODE_NUM})")
+_FILAMENT_OVERRIDE_KEYS = frozenset(
+    {
+        "close_fan_the_first_x_layers",
+        "additional_cooling_fan_speed",
+        "filament_flow_ratio",
+        "nozzle_temperature",
+        "nozzle_temperature_initial_layer",
+        "fan_min_speed",
+        "fan_max_speed",
+        "overhang_fan_speed",
+        "overhang_fan_threshold",
+        "filament_retraction_length",
+        "filament_wipe_distance",
+    }
+)
+
+
+def max_profile_value(raw: Any) -> float:
+    """Read the highest finite setting across extruders, skipping nil or malformed values."""
+    values = raw if isinstance(raw, (list, tuple)) else (raw,)
+    highest = 0.0
+    for value in values:
+        if not isinstance(value, (str, int, float)):
+            continue
+        for part in re.split(r"[;,]", str(value)):
+            token = part.strip().strip('"').removesuffix("%").strip()
+            if not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)", token):
+                continue
+            number = float(token)
+            if math.isfinite(number):
+                highest = max(highest, number)
+    return highest
+
+
+def format_recommended_slice_args(overrides: list[str]) -> str:
+    """Format KEY=VALUE overrides into ready-to-run p2s_slice.py --set / --set-filament flags."""
+    parts: list[str] = []
+    for item in overrides:
+        key, _, _ = item.partition("=")
+        flag = "--set-filament" if key.strip() in _FILAMENT_OVERRIDE_KEYS else "--set"
+        parts.append(f"{flag} {shlex.quote(item)}")
+    return " ".join(parts)
+
+
+class _ToolpathQualityTracker:
+    """Streaming O(1)-memory geometric toolpath risk tracker (bounded to <= 64 objects)."""
+
+    def __init__(self) -> None:
+        self.in_model = False
+        self.cur_feat = ""
+        self.cur_layer = 0
+        self.cur_z = 0.0
+        self.cur_obj = "0"
+        self.cur_obj_layer = 0
+        self.obj_layer_seen: dict[str, tuple[int, int]] = {}
+        self.cur_part_fan = 0.0
+        self.cur_x: float | None = None
+        self.cur_y: float | None = None
+        self.x_min: float | None = None
+        self.x_max: float | None = None
+        self.y_min: float | None = None
+        self.y_max: float | None = None
+
+        self.obj_l1_outer: dict[str, list[float]] = {}
+        self.obj_l2_outer: dict[str, list[float]] = {}
+        self.obj_l2_zero_fan: set[str] = set()
+
+        self.top_short_cur = 0
+        self.top_tot_cur = 0
+        self.max_top_short = 0
+        self.max_top_short_tot = 0
+        self.max_top_short_layer = 0
+        self.max_top_short_z = 0.0
+
+        self.prev_obj_outer: dict[str, list[float]] = {}
+        self.cur_obj_outer: dict[str, list[float]] = {}
+        self.cur_obj_top_short: dict[str, int] = {}
+        self.cur_obj_fvs_max: dict[str, float] = {}
+        self.streak_x: dict[str, int] = {}
+        self.streak_y: dict[str, int] = {}
+        self.dome_top_streak = 0
+        self.dome_max_step = 0.0
+        self.dome_top_short = 0
+        self.dome_crown_layer = 0
+        self.dome_crown_z = 0.0
+        self.dome_fvs_max = 0.0
+        self.prime_line_min_y = 999.0
+
+    def flush_layer(self) -> None:
+        if (
+            self.top_tot_cur >= 20
+            and self.top_short_cur / self.top_tot_cur >= 0.65
+            and self.top_short_cur > self.max_top_short
+        ):
+            self.max_top_short = self.top_short_cur
+            self.max_top_short_tot = self.top_tot_cur
+            self.max_top_short_layer = self.cur_layer
+            self.max_top_short_z = self.cur_z
+
+        for oid, cb in self.cur_obj_outer.items():
+            if oid in self.prev_obj_outer:
+                pb = self.prev_obj_outer[oid]
+                in_y0, in_y1 = cb[2] - pb[2], pb[3] - cb[3]
+                in_x0, in_x1 = cb[0] - pb[0], pb[1] - cb[1]
+                step = 0.0
+                if 0.22 <= in_y0 <= 2.50 and 0.22 <= in_y1 <= 2.50 and abs(in_y0 - in_y1) <= 0.35:
+                    self.streak_y[oid] = self.streak_y.get(oid, 0) + 1
+                    step = max(in_y0, in_y1)
+                else:
+                    self.streak_y[oid] = 0
+                if 0.22 <= in_x0 <= 2.50 and 0.22 <= in_x1 <= 2.50 and abs(in_x0 - in_x1) <= 0.35:
+                    self.streak_x[oid] = self.streak_x.get(oid, 0) + 1
+                    step = max(step, in_x0, in_x1)
+                else:
+                    self.streak_x[oid] = 0
+                st = max(self.streak_x.get(oid, 0), self.streak_y.get(oid, 0))
+                if st >= 3:
+                    fvs = self.cur_obj_fvs_max.get(oid, 0.0)
+                    if fvs > self.dome_fvs_max:
+                        self.dome_fvs_max = fvs
+                    t_short = self.cur_obj_top_short.get(oid, 0)
+                    if t_short >= 80 and (
+                        t_short > self.dome_top_short or st > self.dome_top_streak
+                    ):
+                        self.dome_top_streak = max(self.dome_top_streak, st)
+                        self.dome_max_step = max(self.dome_max_step, step)
+                        self.dome_top_short = max(self.dome_top_short, t_short)
+                        self.dome_crown_layer = self.cur_layer
+                        self.dome_crown_z = self.cur_z
+            if len(self.prev_obj_outer) < 64 or oid in self.prev_obj_outer:
+                self.prev_obj_outer[oid] = cb
+
+        self.cur_obj_outer = {}
+        self.cur_obj_top_short = {}
+        self.cur_obj_fvs_max = {}
+        self.top_short_cur = 0
+        self.top_tot_cur = 0
+
+    def on_comment(self, line: str) -> None:
+        if line.startswith("; CHANGE_LAYER"):
+            self.flush_layer()
+            self.cur_layer += 1
+        elif line.startswith("; Z_HEIGHT:"):
+            try:
+                self.cur_z = float(line.split(":", 1)[1].strip())
+            except ValueError:
+                pass
+        elif line.startswith("; start printing object, unique label id:"):
+            oid = line.split(":", 1)[1].strip()[:32] or "0"
+            self.cur_obj = oid
+            if len(self.obj_layer_seen) < 64 or oid in self.obj_layer_seen:
+                prev_gl, cnt = self.obj_layer_seen.get(oid, (-1, 0))
+                if prev_gl != self.cur_layer:
+                    cnt += 1
+                    self.obj_layer_seen[oid] = (self.cur_layer, cnt)
+                self.cur_obj_layer = cnt
+            else:
+                self.cur_obj_layer = self.cur_layer
+        elif line.startswith("; stop printing object"):
+            self.cur_obj = "0"
+            self.cur_obj_layer = 0
+        elif (
+            line.startswith("; FEATURE:")
+            or line.startswith(";TYPE:")
+            or line.startswith("; TYPE:")
+        ):
+            feat = line.split(":", 1)[1].strip()
+            self.cur_feat = feat
+            self.in_model = feat not in ("Custom", "Prime tower", "Skirt", "Brim")
+
+    def on_command(self, line: str) -> None:
+        first_ch = line[0]
+        if first_ch == "M" and line.startswith(("M106 ", "M106\t")):
+            if "P" not in line or "P0" in line:
+                if mf := _GCODE_FAN_S_RE.search(line):
+                    self.cur_part_fan = float(mf.group(1))
+            return
+        if first_ch != "G":
+            return
+        mm = _GCODE_MOVE_RE.match(line)
+        if not mm:
+            return
+        body = mm.group(1)
+        mx = _GCODE_X_RE.search(body)
+        my = _GCODE_Y_RE.search(body)
+        if not mx and not my:
+            return
+        nx = float(mx.group(1)) if mx else self.cur_x
+        ny = float(my.group(1)) if my else self.cur_y
+        x0, y0 = self.cur_x, self.cur_y
+        if self.in_model and "E" in body and _GCODE_E_POS_RE.search(body):
+            if nx is not None and ny is not None:
+                self.x_min = nx if self.x_min is None else min(self.x_min, nx)
+                self.x_max = nx if self.x_max is None else max(self.x_max, nx)
+                self.y_min = ny if self.y_min is None else min(self.y_min, ny)
+                self.y_max = ny if self.y_max is None else max(self.y_max, ny)
+                if x0 is not None and y0 is not None:
+                    self.x_min = min(self.x_min, x0)
+                    self.x_max = max(self.x_max, x0)
+                    self.y_min = min(self.y_min, y0)
+                    self.y_max = max(self.y_max, y0)
+                px = x0 if x0 is not None else nx
+                py = y0 if y0 is not None else ny
+                dist = math.hypot(nx - px, ny - py)
+                if max(px, nx) >= 98.0 and min(px, nx) <= 142.0:
+                    self.prime_line_min_y = min(self.prime_line_min_y, py, ny)
+                oid = self.cur_obj
+                ol = self.cur_obj_layer if oid != "0" else (self.cur_layer or 1)
+                if self.cur_feat in ("Outer wall", "Overhang wall") and dist > 0.0:
+                    if len(self.cur_obj_outer) < 64 or oid in self.cur_obj_outer:
+                        b = self.cur_obj_outer.setdefault(oid, [1e9, -1e9, 1e9, -1e9])
+                        b[0] = min(b[0], px, nx)
+                        b[1] = max(b[1], px, nx)
+                        b[2] = min(b[2], py, ny)
+                        b[3] = max(b[3], py, ny)
+                    if ol == 1 and (len(self.obj_l1_outer) < 64 or oid in self.obj_l1_outer):
+                        b1 = self.obj_l1_outer.setdefault(oid, [1e9, -1e9, 1e9, -1e9])
+                        b1[0] = min(b1[0], px, nx)
+                        b1[1] = max(b1[1], px, nx)
+                        b1[2] = min(b1[2], py, ny)
+                        b1[3] = max(b1[3], py, ny)
+                    elif ol == 2 and oid in self.obj_l1_outer:
+                        b2 = self.obj_l2_outer.setdefault(oid, [1e9, -1e9, 1e9, -1e9])
+                        b2[0] = min(b2[0], px, nx)
+                        b2[1] = max(b2[1], px, nx)
+                        b2[2] = min(b2[2], py, ny)
+                        b2[3] = max(b2[3], py, ny)
+                        if self.cur_part_fan <= 1.0:
+                            self.obj_l2_zero_fan.add(oid)
+                elif self.cur_feat == "Top surface" and dist > 0.05:
+                    self.top_tot_cur += 1
+                    if dist <= 2.2:
+                        self.top_short_cur += 1
+                        if len(self.cur_obj_top_short) < 64 or oid in self.cur_obj_top_short:
+                            self.cur_obj_top_short[oid] = self.cur_obj_top_short.get(oid, 0) + 1
+                elif self.cur_feat == "Floating vertical shell" and dist > 0.0:
+                    if len(self.cur_obj_fvs_max) < 64 or oid in self.cur_obj_fvs_max:
+                        if dist > self.cur_obj_fvs_max.get(oid, 0.0):
+                            self.cur_obj_fvs_max[oid] = dist
+        self.cur_x = nx
+        self.cur_y = ny
+
+    def finalize_into_profile(self, profile: dict[str, Any]) -> dict[str, float] | None:
+        self.flush_layer()
+        l2_max = 0.0
+        l2_zero = False
+        for oid, b2 in self.obj_l2_outer.items():
+            b1 = self.obj_l1_outer[oid]
+            outward = max(b1[0] - b2[0], b2[1] - b1[1], b1[2] - b2[2], b2[3] - b1[3])
+            if outward > l2_max or (outward >= 0.28 and oid in self.obj_l2_zero_fan and not l2_zero):
+                if outward >= l2_max:
+                    l2_max = outward
+                if outward >= 0.28 and oid in self.obj_l2_zero_fan:
+                    l2_zero = True
+        if self.obj_l2_outer:
+            profile["toolpath_l2_outward_mm"] = round(l2_max, 3)
+            profile["toolpath_l2_zero_fan"] = l2_zero
+        if self.max_top_short >= 80:
+            profile["toolpath_top_short_strokes"] = self.max_top_short
+            profile["toolpath_top_short_layer"] = self.max_top_short_layer
+            profile["toolpath_top_short_z"] = round(self.max_top_short_z, 2)
+        if self.dome_top_short >= 80:
+            profile["toolpath_dome_streak"] = self.dome_top_streak
+            profile["toolpath_dome_step_mm"] = round(self.dome_max_step, 3)
+            profile["toolpath_dome_top_short"] = self.dome_top_short
+            profile["toolpath_dome_layer"] = self.dome_crown_layer
+            profile["toolpath_dome_z"] = round(self.dome_crown_z, 2)
+        if self.dome_fvs_max >= 40.0:
+            profile["toolpath_dome_fvs_mm"] = round(self.dome_fvs_max, 1)
+        if self.prime_line_min_y < 2.0:
+            profile["toolpath_prime_min_y_mm"] = round(self.prime_line_min_y, 2)
+
+        if (
+            self.x_min is not None
+            and self.x_max is not None
+            and self.y_min is not None
+            and self.y_max is not None
+        ):
+            return {
+                "x_min": round(self.x_min, 2),
+                "x_max": round(self.x_max, 2),
+                "y_min": round(self.y_min, 2),
+                "y_max": round(self.y_max, 2),
+            }
+        return None
+
+
+def quality_issues(
+    profile: dict[str, Any],
+    *,
+    petg_matte: bool,
+    filament_ids: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Evaluate real G-code toolpath & profile hazards, returning Mode B blocking status & fixes."""
+    issues: list[dict[str, Any]] = []
+
+    if petg_matte and profile.get("emitted_aux_fan"):
+        issues.append(
+            {
+                "id": "aux_fan",
+                "blocking": True,
+                "message": (
+                    "检测到 PETG Matte 启用了侧吹辅助风，易引发细薄壁冷脆破洞。"
+                    "建议设置 additional_cooling_fan_speed=0 关闭侧吹。"
+                ),
+                "suggested_overrides": ["additional_cooling_fan_speed=0"],
+            }
+        )
+
+    if petg_matte and filament_ids:
+        flows = re.split(r"[;,]", str(profile.get("filament_flow_ratio") or ""))
+        if any(fid == "GFG03" and flow.strip() == "0.95" for fid, flow in zip(filament_ids, flows)):
+            issues.append(
+                {
+                    "id": "default_flow",
+                    "blocking": False,
+                    "message": "PETG Matte 使用官方默认流量 0.95，请核对网关中该耗材的标定流量（推荐 0.97）",
+                    "suggested_overrides": ["filament_flow_ratio=0.97"],
+                }
+            )
+
+    thick = (
+        max_profile_value(profile.get("bottom_shell_layers")) >= 6
+        or max_profile_value(profile.get("sparse_infill_density")) >= 100
+    )
+    if thick and max_profile_value(profile.get("infill_wall_overlap")) >= 30:
+        issues.append(
+            {
+                "id": "overlap",
+                "blocking": True,
+                "message": (
+                    "厚实底或 100% 实心填充叠加 infill_wall_overlap >= 30%，周边易累积过挤凸棱，"
+                    "导致喷嘴刮料、船身线（hull line）明显。建议 infill_wall_overlap <= 25%，"
+                    "或改用顶底各 5 层 + Gyroid 核心。"
+                ),
+                "suggested_overrides": ["infill_wall_overlap=25%"],
+            }
+        )
+
+    l2_out = float(profile.get("toolpath_l2_outward_mm") or 0.0)
+    l2_zero_fan = bool(profile.get("toolpath_l2_zero_fan"))
+    elefant = max_profile_value(profile.get("elefant_foot_compensation"))
+    close_fan = max_profile_value(profile.get("close_fan_the_first_x_layers"))
+    if (l2_out >= 0.32 and elefant > 0) or (
+        l2_out >= 0.28 and l2_zero_fan and (elefant > 0 or close_fan >= 2)
+    ):
+        fixes: list[str] = []
+        if elefant > 0:
+            fixes.append("elefant_foot_compensation=0")
+        if close_fan >= 2 or l2_zero_fan:
+            fixes.append("close_fan_the_first_x_layers=1")
+        fan_note = "且 L2 无冷却风" if l2_zero_fan else ""
+        issues.append(
+            {
+                "id": "bottom_overhang_elefant",
+                "blocking": True,
+                "message": (
+                    f"实测首层至第 2 层外壁单步外扩达 {l2_out:.3f}mm（贴底倒角/底圆弧叠加象脚补偿{fan_note}，"
+                    "外壁悬空 >70%），易引发底缘翘唇、刮料或掉丝。贴底倒角/底弧件建议 "
+                    "elefant_foot_compensation=0、close_fan_the_first_x_layers=1。"
+                ),
+                "suggested_overrides": fixes or ["elefant_foot_compensation=0"],
+            }
+        )
+    elif elefant > 0 and close_fan >= 2 and "toolpath_l2_outward_mm" not in profile:
+        issues.append(
+            {
+                "id": "chamfer",
+                "blocking": False,
+                "message": (
+                    "若底部从 Z=0 起有 ≤45° 倒角，象脚补偿叠加 close_fan_the_first_x_layers >= 2，"
+                    "第 2–3 层易形成缺乏冷却的悬垂台阶。底部倒角件建议 elefant_foot_compensation=0、"
+                    "close_fan_the_first_x_layers=1。"
+                ),
+                "suggested_overrides": [
+                    "elefant_foot_compensation=0",
+                    "close_fan_the_first_x_layers=1",
+                ],
+            }
+        )
+
+    if petg_matte and max_profile_value(profile.get("top_surface_speed")) >= 150:
+        issues.append(
+            {
+                "id": "top",
+                "blocking": True,
+                "message": (
+                    "PETG Matte 在 top_surface_speed >= 150 mm/s 时接近 13 mm³/s 熔融上限，"
+                    "易出现筋根堆料、窄筋顶面针孔。建议降至 80–100 mm/s，窄筋设 only_one_wall_top=0。"
+                ),
+                "suggested_overrides": ['top_surface_speed=["100","100","100"]'],
+            }
+        )
+
+    top_wall_type = str(profile.get("top_one_wall_type") or "").strip().lower()
+    if top_wall_type == "not apply":
+        one_wall_top = False
+    elif top_wall_type in ("all top", "topmost"):
+        one_wall_top = True
+    else:
+        one_wall_top = max_profile_value(profile.get("only_one_wall_top")) >= 1
+
+    dome_short = int(profile.get("toolpath_dome_top_short") or 0)
+    top_short = int(profile.get("toolpath_top_short_strokes") or 0)
+    if one_wall_top and dome_short >= 80:
+        layer = int(profile.get("toolpath_dome_layer") or 0)
+        z_mm = float(profile.get("toolpath_dome_z") or 0.0)
+        step = float(profile.get("toolpath_dome_step_mm") or 0.0)
+        issues.append(
+            {
+                "id": "curved_top_one_wall",
+                "blocking": True,
+                "message": (
+                    f"检测到卧放弧顶/拱顶收口（L{layer} Z={z_mm:g}mm 外壁步退达 {step:.2f}mm，"
+                    f"含 {dome_short} 段 ≤2.2mm 碎顶面锯齿）且启用了顶面单墙，顶冠孤立外壁无内壁支撑"
+                    "易脱粘剥离并产生阶梯纹。建议设 only_one_wall_top=0、top_one_wall_type='not apply'"
+                    "（弧顶件并建议开启可变层高 0.08–0.12mm）。"
+                ),
+                "suggested_overrides": [
+                    "only_one_wall_top=0",
+                    "top_one_wall_type=not apply",
+                ],
+            }
+        )
+    elif one_wall_top and petg_matte and top_short >= 200:
+        layer = int(profile.get("toolpath_top_short_layer") or 0)
+        z_mm = float(profile.get("toolpath_top_short_z") or 0.0)
+        issues.append(
+            {
+                "id": "narrow_top_one_wall",
+                "blocking": True,
+                "message": (
+                    f"检测到 PETG Matte 窄顶面/薄筋顶（L{layer} Z={z_mm:g}mm 含 {top_short} 段 ≤2.2mm "
+                    "超短锯齿折返）且启用了顶面单墙，易出现排状微针孔或边缘起丝。"
+                    "建议设 only_one_wall_top=0、top_one_wall_type='not apply' 改由 Arachne 多墙封顶。"
+                ),
+                "suggested_overrides": [
+                    "only_one_wall_top=0",
+                    "top_one_wall_type=not apply",
+                ],
+            }
+        )
+
+    dome_fvs = float(profile.get("toolpath_dome_fvs_mm") or 0.0)
+    infill_raw = profile.get("sparse_infill_density")
+    infill_pct = max_profile_value(infill_raw) if infill_raw is not None else 15.0
+    if dome_fvs >= 60.0 and 0.0 < infill_pct <= 18.0:
+        issues.append(
+            {
+                "id": "dome_floating_shell",
+                "blocking": True,
+                "message": (
+                    f"检测到卧放拱顶内部存在 {dome_fvs:.1f}mm 长跨度 Floating vertical shell 直线且稀疏填充仅 "
+                    f"{infill_pct:g}%，易在空腔上方凌空拉线挂嘴。建议将 sparse_infill_density 提至 25% "
+                    "或降低 vertical_shell_speed。"
+                ),
+                "suggested_overrides": [
+                    "sparse_infill_density=25%",
+                    "vertical_shell_speed=50%",
+                ],
+            }
+        )
+
+    if "toolpath_prime_min_y_mm" in profile and float(profile["toolpath_prime_min_y_mm"]) < 1.5:
+        y_val = float(profile["toolpath_prime_min_y_mm"])
+        issues.append(
+            {
+                "id": "prime_line_proximity",
+                "blocking": False,
+                "message": (
+                    f"模型前缘在 X=98..142mm 区间距热床前边仅 Y={y_val:.2f}mm，紧贴前排料线（Y=-0.2mm），"
+                    "建议排盘往 +Y 平移 ≥5–10mm。"
+                ),
+                "suggested_overrides": [],
+            }
+        )
+
+    return issues
+
+
 def find_bambu_studio_bin() -> Path:
     env_bin = os.environ.get("BAMBU_STUDIO_BIN")
     if env_bin:
@@ -688,7 +1177,16 @@ def build_profiles(
 
     process = resolve_preset(preset_root, "process", process_name)
     process["print_settings_id"] = process_name
-    process.update(process_overrides)
+    synced_overrides = dict(process_overrides)
+    if "only_one_wall_top" in synced_overrides and "top_one_wall_type" not in synced_overrides:
+        synced_overrides["top_one_wall_type"] = (
+            "not apply" if str(synced_overrides["only_one_wall_top"]).strip() == "0" else "all top"
+        )
+    elif "top_one_wall_type" in synced_overrides and "only_one_wall_top" not in synced_overrides:
+        synced_overrides["only_one_wall_top"] = (
+            "0" if str(synced_overrides["top_one_wall_type"]).strip().lower() == "not apply" else "1"
+        )
+    process.update(synced_overrides)
     process["curr_bed_type"] = bed_type
 
     if not allow_brim:
@@ -704,30 +1202,45 @@ def build_profiles(
 
 
 def _extract_xy_bounds(gcode_text: str) -> dict[str, float] | None:
-    xs: list[float] = []
-    ys: list[float] = []
-    in_model = False
-    move_re = re.compile(r"^G1\s+[^;]*X(-?[0-9.]+)\s+Y(-?[0-9.]+)[^;]*\sE[0-9.]")
-
-    for line in gcode_text.splitlines():
-        if line.startswith("; FEATURE:") or line.startswith(";TYPE:") or line.startswith("; TYPE:"):
-            feat = line.split(":", 1)[1].strip()
-            in_model = feat not in ("Custom", "Prime tower", "Skirt", "Brim")
+    tracker = _ToolpathQualityTracker()
+    in_config = False
+    for raw_line in gcode_text.splitlines():
+        line = raw_line.strip()
+        if not line:
             continue
-        if in_model:
-            m = move_re.match(line)
-            if m:
-                xs.append(float(m.group(1)))
-                ys.append(float(m.group(2)))
+        if line.startswith(";"):
+            if line.startswith("; CONFIG_BLOCK_START"):
+                in_config = True
+            elif line.startswith("; CONFIG_BLOCK_END"):
+                in_config = False
+            elif not in_config:
+                tracker.on_comment(line)
+            continue
+        if not in_config:
+            tracker.on_command(line)
+    return tracker.finalize_into_profile({})
 
-    if not xs:
-        return None
-    return {
-        "x_min": round(min(xs), 2),
-        "x_max": round(max(xs), 2),
-        "y_min": round(min(ys), 2),
-        "y_max": round(max(ys), 2),
+
+_LOCAL_QUALITY_KEYS = frozenset(
+    {
+        "curr_bed_type",
+        "filament_ids",
+        "filament_flow_ratio",
+        "bottom_shell_layers",
+        "top_shell_layers",
+        "sparse_infill_density",
+        "infill_wall_overlap",
+        "elefant_foot_compensation",
+        "close_fan_the_first_x_layers",
+        "top_surface_speed",
+        "internal_solid_infill_speed",
+        "only_one_wall_top",
+        "top_one_wall_type",
+        "wall_loops",
+        "wall_generator",
     }
+)
+_LOCAL_M106_P2_RE = re.compile(r"^M106\s+P2\s+S([1-9]\d*)\b")
 
 
 def audit_gcode_3mf(
@@ -735,6 +1248,7 @@ def audit_gcode_3mf(
     *,
     allow_brim: bool = False,
     allow_support: bool | None = None,
+    allow_quality_warnings: bool = False,
     expected_filament_type: str | None = None,
     max_plates: int | None = None,
     extract_previews_to: Path | None = None,
@@ -745,6 +1259,8 @@ def audit_gcode_3mf(
 
     failures: list[str] = []
     warnings: list[str] = []
+    quality_failures_all: list[str] = []
+    suggested_overrides_all: list[str] = []
 
     with zipfile.ZipFile(gcode_3mf, "r") as zf:
         names = zf.namelist()
@@ -779,21 +1295,63 @@ def audit_gcode_3mf(
 
         for plate_idx, gcode_member in plate_pairs:
             gcode_text = zf.read(gcode_member).decode("utf-8", errors="replace")
-            bed_profile = {}
+            bed_profile: dict[str, Any] = {}
+            tracker = _ToolpathQualityTracker()
             in_config = False
-            for line in gcode_text.splitlines():
-                line = line.strip()
+            in_end_gcode = False
+            has_aux_m106 = False
+            has_aux_m142 = False
+            brim_hits: list[str] = []
+            sup_hits: list[str] = []
+            for raw_line in gcode_text.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
                 if line.startswith("; CONFIG_BLOCK_START"):
                     in_config = True
+                    tracker.in_model = False
                 elif line.startswith("; CONFIG_BLOCK_END"):
                     in_config = False
                 elif line.startswith(";"):
+                    if not in_config:
+                        if "P2S end gcode" in line:
+                            in_end_gcode = True
+                        if "FEATURE: Brim" in line or ";TYPE:Brim" in line or "; TYPE:Brim" in line:
+                            brim_hits.append(line)
+                        if (
+                            "FEATURE: Support" in line
+                            or ";TYPE:Support" in line
+                            or "; TYPE:Support" in line
+                        ):
+                            sup_hits.append(line)
+                        tracker.on_comment(line)
                     name, sep, value = line[1:].partition("=")
                     key = name.strip()
-                    if sep and (key == "curr_bed_type" or "_plate_temp" in key):
-                        bed_profile.setdefault(key, value.strip().strip('"'))
-                elif not in_config and line.startswith(("M140", "M190", "G29.1", "m140", "m190", "g29.1")):
-                    scan_bed_command(line, bed_profile)
+                    if sep and (key in _LOCAL_QUALITY_KEYS or "_plate_temp" in key):
+                        cleaned_val = value.strip().strip('"')
+                        if cleaned_val:
+                            bed_profile.setdefault(key, cleaned_val)
+                elif not in_config:
+                    if line.startswith(("M140", "M190", "G29.1", "m140", "m190", "g29.1")):
+                        scan_bed_command(line, bed_profile)
+                    elif line[0] == "G":
+                        tracker.on_command(line)
+                    elif line.startswith(("M142 ", "M142\t")):
+                        cleaned_cmd = re.sub(r"\s+", " ", line.split(";", 1)[0]).strip()
+                        if re.match(r"^M142 P1\b", cleaned_cmd):
+                            has_aux_m142 = True
+                    elif line.startswith(("M106 ", "M106\t")):
+                        tracker.on_command(line)
+                        if (
+                            not has_aux_m106
+                            and not in_end_gcode
+                            and "filter fan" not in line.lower()
+                            and _LOCAL_M106_P2_RE.match(line)
+                        ):
+                            has_aux_m106 = True
+
+            bed_profile["emitted_aux_fan"] = has_aux_m106 or has_aux_m142
+            xy_bounds = tracker.finalize_into_profile(bed_profile)
             bed = bed_report(read_plate_bed(zf, plate_idx), bed_profile)
             failures.extend(plate_failures(bed, active_plate or bed))
 
@@ -815,21 +1373,11 @@ def audit_gcode_3mf(
                         f"{gcode_member}: non-T0 initial AMS slot detected (valid P2S M620/T/M621 sequence present)"
                     )
 
-            brim_hits = [
-                ln.strip()
-                for ln in gcode_text.splitlines()
-                if "FEATURE: Brim" in ln or ";TYPE:Brim" in ln or "; TYPE:Brim" in ln
-            ]
             if not allow_brim and brim_hits:
                 failures.append(
                     f"No-Brim check FAILED ({gcode_member}) — found {len(brim_hits)} Brim path(s)"
                 )
 
-            sup_hits = [
-                ln.strip()
-                for ln in gcode_text.splitlines()
-                if "FEATURE: Support" in ln or ";TYPE:Support" in ln or "; TYPE:Support" in ln
-            ]
             if allow_support is False and sup_hits:
                 failures.append(
                     f"Unexpected Support paths in {gcode_member} ({len(sup_hits)} blocks)"
@@ -881,14 +1429,42 @@ def audit_gcode_3mf(
             if allow_support is False and plate_meta.get("support_used") == "true":
                 failures.append(f"Plate {plate_idx} reports support_used=true while support is disabled")
 
+            xml_types = {f.get("type", "").upper() for f in filaments_info if f.get("type")}
+            if not xml_types and fil_type_gc:
+                xml_types = {
+                    part.strip().upper()
+                    for part in re.split(r"[;,]", fil_type_gc)
+                    if part.strip()
+                }
             if expected_filament_type:
-                xml_types = {f.get("type", "").upper() for f in filaments_info if f.get("type")}
                 if xml_types and expected_filament_type.upper() not in xml_types:
                     failures.append(
                         f"Plate {plate_idx} filament type mismatch: expected {expected_filament_type}, got {sorted(xml_types)}"
                     )
 
-            xy_bounds = _extract_xy_bounds(gcode_text)
+            ids = [
+                s.strip().upper()
+                for s in re.split(r"[;,]", str(bed_profile.get("filament_ids") or ""))
+                if s.strip()
+            ]
+            petg_matte = "PETG" in xml_types and "GFG03" in ids
+            issues = quality_issues(bed_profile, petg_matte=petg_matte, filament_ids=ids)
+            plate_warnings = [item["message"] for item in issues]
+            warnings.extend(plate_warnings)
+            plate_q_failures = (
+                []
+                if allow_quality_warnings
+                else [f"QUALITY_RISK {item['message']}" for item in issues if item["blocking"]]
+            )
+            quality_failures_all.extend(plate_q_failures)
+            failures.extend(plate_q_failures)
+            plate_overrides = list(
+                dict.fromkeys(ov for item in issues for ov in item.get("suggested_overrides", ()))
+            )
+            for ov in plate_overrides:
+                if ov not in suggested_overrides_all:
+                    suggested_overrides_all.append(ov)
+
             if xy_bounds and (
                 xy_bounds["x_min"] < 0.0
                 or xy_bounds["x_max"] > P2S_BED_SIZE_MM
@@ -936,11 +1512,15 @@ def audit_gcode_3mf(
                     "support_path_count": len(sup_hits),
                     "outside": plate_meta.get("outside"),
                     "xy_bounds_mm": xy_bounds,
+                    "quality_failures": plate_q_failures,
+                    "suggested_overrides": plate_overrides,
+                    "recommended_slice_args": format_recommended_slice_args(plate_overrides),
                     "filaments": filaments_info,
                     "preview_png": extracted_png,
                 }
             )
 
+    recommended_slice_args = format_recommended_slice_args(suggested_overrides_all)
     return {
         "audited_at_utc": datetime.now(UTC).isoformat(timespec="seconds"),
         "gcode_3mf": str(gcode_3mf.resolve()),
@@ -948,7 +1528,10 @@ def audit_gcode_3mf(
         "plate_count": len(plate_reports),
         "pass": len(failures) == 0,
         "failures": failures,
-        "warnings": warnings,
+        "quality_failures": quality_failures_all,
+        "suggested_overrides": suggested_overrides_all,
+        "recommended_slice_args": recommended_slice_args,
+        "warnings": list(dict.fromkeys(warnings)),
         "plates": plate_reports,
     }
 
@@ -1045,6 +1628,13 @@ def print_report(report: dict[str, Any]) -> None:
         print(f"  WARNING: {w}")
     for f in report["failures"]:
         print(f"  FAILURE: {f}")
+    if rec_args := report.get("recommended_slice_args"):
+        print(f"  SUGGESTED RE-SLICE ARGS: {rec_args}")
+    if report.get("quality_failures"):
+        print(
+            "  NOTE: Mode B quality gate blocked risky toolpath/profile settings "
+            "(re-slice with suggested args above, or pass --allow-quality-warnings to bypass)."
+        )
 
     if report["pass"]:
         print("\nNext step (ONLY after checking status/AMS/bed and getting user authorization):")
@@ -1085,6 +1675,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--support", action="store_true")
     p.add_argument("--support-type")
     p.add_argument("--allow-brim", action="store_true")
+    p.add_argument(
+        "--allow-quality-warnings",
+        action="store_true",
+        help="Bypass Mode B toolpath/profile quality gate (hard plate/P2S red lines still apply).",
+    )
     p.add_argument("--brim-width")
     p.add_argument("--set", dest="extra_sets", action="append", default=[], metavar="KEY=VALUE")
     p.add_argument("--arrange", type=int, choices=(0, 1), default=1)
@@ -1203,6 +1798,7 @@ def main(argv: list[str] | None = None) -> int:
             active_plate=active_plate,
             allow_brim=args.allow_brim,
             allow_support=True if args.support else None,
+            allow_quality_warnings=args.allow_quality_warnings,
             max_plates=max_plates,
         )
         if args.as_json:
@@ -1321,6 +1917,7 @@ def main(argv: list[str] | None = None) -> int:
         gcode_3mf,
         allow_brim=args.allow_brim,
         allow_support=args.support,
+        allow_quality_warnings=args.allow_quality_warnings,
         expected_filament_type=expected_type,
         active_plate=settings["profile_resolution"],
         max_plates=max_plates,

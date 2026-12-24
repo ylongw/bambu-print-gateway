@@ -33,7 +33,12 @@ _FILAMENT_RANGES = {
     "pre_start_fan_time": (1, 0, 60),
     "temperature_vitrification": (1, 30, 150),
 }
-_SPEED_RANGES = {"outer_wall_speed": (3, 1, 500), "inner_wall_speed": (3, 1, 500)}
+_SPEED_RANGES = {
+    "outer_wall_speed": (3, 1, 500),
+    "inner_wall_speed": (3, 1, 500),
+    "top_surface_speed": (3, 1, 500),
+    "internal_solid_infill_speed": (3, 1, 500),
+}
 _FIRST_LAYER_SPEEDS = {
     "initial_layer_speed": (3, 1, 150),
     "initial_layer_infill_speed": (3, 1, 150),
@@ -240,8 +245,36 @@ def _validate_scenarios(data: dict, patches: dict, deployment: bool) -> None:
             if data["filaments"].get(name, {}).get("family") != "PETG":
                 raise ProfileError("内置 PETG 工况仅适用于 PETG 耗材")
         process = _mapping(
-            patch.get("process_overrides", {}), {*_SPEED_RANGES, "infill_wall_overlap"}
+            patch.get("process_overrides", {}),
+            {
+                *_SPEED_RANGES,
+                "infill_wall_overlap",
+                "only_one_wall_top",
+                "top_one_wall_type",
+            },
         )
+        if process.get("only_one_wall_top", "0") not in ("0", "1"):
+            raise ProfileError("only_one_wall_top 需要字符串 0 或 1")
+        if process.get("top_one_wall_type", "not apply") not in (
+            "not apply",
+            "all top",
+            "topmost",
+        ):
+            raise ProfileError("top_one_wall_type 需要 not apply、all top 或 topmost")
+        if (
+            "only_one_wall_top" in process
+            and "top_one_wall_type" in process
+            and (process["only_one_wall_top"] == "0") != (process["top_one_wall_type"] == "not apply")
+        ):
+            raise ProfileError("only_one_wall_top 与 top_one_wall_type 冲突")
+        if "only_one_wall_top" in process and "top_one_wall_type" not in process:
+            scenario["process_overrides"]["top_one_wall_type"] = (
+                "not apply" if process["only_one_wall_top"] == "0" else "all top"
+            )
+        elif "top_one_wall_type" in process and "only_one_wall_top" not in process:
+            scenario["process_overrides"]["only_one_wall_top"] = (
+                "0" if process["top_one_wall_type"] == "not apply" else "1"
+            )
         if "infill_wall_overlap" in process:
             _percentage(process["infill_wall_overlap"])
         _validate_vectors({k: v for k, v in process.items() if k in _SPEED_RANGES}, _SPEED_RANGES)
@@ -333,7 +366,36 @@ class ProfileRegistry:
             if patch is None:
                 self.path.unlink(missing_ok=True)
                 return self._snapshot({})
+            patch = deepcopy(patch)
+            if isinstance(patch, dict) and isinstance(patch.get("scenarios"), dict):
+                for sc_patch in patch["scenarios"].values():
+                    if isinstance(sc_patch, dict) and isinstance(sc_patch.get("process_overrides"), dict):
+                        po = sc_patch["process_overrides"]
+                        if po.get("only_one_wall_top") in ("0", "1") and "top_one_wall_type" not in po:
+                            po["top_one_wall_type"] = (
+                                "not apply" if po["only_one_wall_top"] == "0" else "all top"
+                            )
+                        elif (
+                            po.get("top_one_wall_type") in ("not apply", "all top", "topmost")
+                            and "only_one_wall_top" not in po
+                        ):
+                            po["only_one_wall_top"] = (
+                                "0" if po["top_one_wall_type"] == "not apply" else "1"
+                            )
             delta = self._read()
+            if isinstance(patch, dict) and isinstance(patch.get("scenarios"), dict):
+                for sc_key, sc_patch in patch["scenarios"].items():
+                    if (
+                        isinstance(sc_patch, dict)
+                        and isinstance(sc_patch.get("process_overrides"), dict)
+                        and isinstance(delta.get("scenarios", {}).get(sc_key, {}).get("process_overrides"), dict)
+                    ):
+                        d_po = delta["scenarios"][sc_key]["process_overrides"]
+                        p_po = sc_patch["process_overrides"]
+                        if "only_one_wall_top" in p_po and "top_one_wall_type" not in p_po:
+                            d_po.pop("top_one_wall_type", None)
+                        elif "top_one_wall_type" in p_po and "only_one_wall_top" not in p_po:
+                            d_po.pop("only_one_wall_top", None)
             _merge(delta, patch)
             snapshot = self._snapshot(delta)
             with tempfile.NamedTemporaryFile(

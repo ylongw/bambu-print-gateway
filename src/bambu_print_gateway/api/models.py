@@ -12,6 +12,7 @@ from fastapi import UploadFile
 from pydantic import BaseModel, Field
 
 from ..engine import GatewayError
+from ..feedback import DEFECT_TAGS, TriageStatus, Verdict
 from ..security import AuthenticatedCaller
 from ..state import now_cst_iso
 
@@ -74,6 +75,7 @@ class UploadInitRequest(BaseModel):
     plate: int = Field(default=1, ge=1, le=99)
     allow_brim: bool = False
     allow_plate_mismatch: bool = False
+    allow_quality_warnings: bool = False
     storage: str | None = None
 
 
@@ -207,3 +209,24 @@ class UpdateScheduleRequest(BaseModel):
 class UpdateRecordingRequest(BaseModel):
     pinned: bool | None = None
     note: str | None = Field(default=None, max_length=500)
+
+
+class CreateFeedbackRequest(BaseModel, extra="forbid"):
+    printer: str | None = None
+    run_id: str | None = Field(default=None, max_length=64)
+    verdict: Verdict
+    defects: list[str] = Field(
+        default_factory=list, max_length=16, description="常用缺陷标签：" + ", ".join(DEFECT_TAGS)
+    )
+    region: str = Field(default="", max_length=120)
+    z_mm: str = Field(default="", max_length=40)
+    note: str = Field(default="", max_length=2000)
+    source_host: str = Field(default="", max_length=80)
+
+
+class UpdateFeedbackRequest(BaseModel, extra="forbid"):
+    triage_status: TriageStatus | None = None
+    triage_note: str | None = Field(default=None, max_length=2000)
+    root_cause: str | None = Field(default=None, max_length=1000)
+    case_ref: str | None = Field(default=None, max_length=120)
+    applied_profile_revision: str | None = Field(default=None, max_length=64)

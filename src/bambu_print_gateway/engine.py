@@ -34,6 +34,7 @@ from .preview_cache import PreviewCache
 from .profiles import ProfileRegistry
 from .recorder import PrintRecorder, RecordingStore, default_fetch_jpeg
 from .scheduler import ScheduleDispatcher, ScheduleStore
+from .services.feedback_ops import FeedbackEngineMixin
 from .services.filaments_ops import FilamentEngineMixin
 from .services.profiles_ops import ProfileEngineMixin
 from .services.recordings_ops import RecordingEngineMixin
@@ -353,6 +354,7 @@ class GatewayEngine(
     ProfileEngineMixin,
     ScheduleEngineMixin,
     RecordingEngineMixin,
+    FeedbackEngineMixin,
 ):
     """Thread-safe printer orchestrator shared across LAN and WAN FastAPI servers."""
 
@@ -372,6 +374,7 @@ class GatewayEngine(
         self.schedules = ScheduleStore(state.db_path)
         self.scheduler = ScheduleDispatcher(self, self.schedules)
         self.recording_store = RecordingStore(state.db_path, config.server.state_dir / "recordings")
+        self.feedback_store = self.recording_store.feedback_store
         self.recorder = PrintRecorder(self, self.recording_store)
 
     def get_printer(self, printer_name: str | None) -> PrinterEntry:
@@ -826,6 +829,7 @@ class GatewayEngine(
         plate: int = 1,
         allow_brim: bool = False,
         allow_plate_mismatch: bool = False,
+        allow_quality_warnings: bool = False,
     ) -> dict[str, Any]:
         printer = self.get_printer(printer_name)
         if not 1 <= plate <= 99:
@@ -840,6 +844,7 @@ class GatewayEngine(
                 forbid_brim=printer.forbid_brim_by_default and not allow_brim,
                 active_plate=self.get_active_plate(printer.name),
                 allow_plate_mismatch=allow_plate_mismatch,
+                allow_quality_warnings=allow_quality_warnings,
             )
         except SliceAuditError as exc:
             raise GatewayError(str(exc), status_code=422, code="SLICE_AUDIT_FAILED") from None
@@ -857,6 +862,7 @@ class GatewayEngine(
         plate: int = 1,
         allow_brim: bool = False,
         allow_plate_mismatch: bool = False,
+        allow_quality_warnings: bool = False,
         requested_remote_name: str | None = None,
         storage: str | None = None,
     ) -> dict[str, Any]:
@@ -873,8 +879,12 @@ class GatewayEngine(
         # 1. Server-side slice safety audit before touching the printer.
         try:
             audit = self.inspect_project_file(
-                file_path, printer_name=printer.name, plate=plate, allow_brim=allow_brim,
+                file_path,
+                printer_name=printer.name,
+                plate=plate,
+                allow_brim=allow_brim,
                 allow_plate_mismatch=allow_plate_mismatch,
+                allow_quality_warnings=allow_quality_warnings,
             )["audit"]
         except GatewayError as exc:
             self.state.append_audit(
@@ -896,13 +906,26 @@ class GatewayEngine(
                 ok=False,
                 detail={"failures": audit["failures"], "original_name": Path(original_name).name},
             )
+            rec_args = audit.get("recommended_slice_args") or ""
+            if audit.get("quality_failures"):
+                hint = (
+                    f"请更新切片脚本并使用网关预设重切（建议参数：{rec_args}）；"
+                    "若已确认需按当前刀路强行上传，请显式传 --allow-quality-warnings（allow_quality_warnings=true）"
+                    if rec_args
+                    else "检测到高置信度刀路质量风险；请按建议重切或显式传 --allow-quality-warnings（allow_quality_warnings=true）"
+                )
+            else:
+                hint = "请使用 p2s_slice.py 重新切片，或确认盘号与 Brim 设置后再上传"
             raise GatewayError(
                 "切片红线安检未通过：" + "；".join(audit["failures"]),
                 status_code=422,
                 code="SLICE_AUDIT_FAILED",
-                hint="请使用 p2s_slice.py 重新切片，或确认盘号与 Brim 设置后再上传",
+                hint=hint,
                 detail={
                     "failures": audit["failures"],
+                    "quality_failures": audit.get("quality_failures", []),
+                    "suggested_overrides": audit.get("suggested_overrides", []),
+                    "recommended_slice_args": rec_args,
                     "warnings": audit["warnings"],
                     "plate": audit["plate"],
                     "printer_model": audit["printer_model"],
@@ -1027,6 +1050,7 @@ class GatewayEngine(
                 "already_present": already_present,
                 "plate_id": active_plate["plate_id"],
                 "allow_plate_mismatch": allow_plate_mismatch,
+                "allow_quality_warnings": allow_quality_warnings,
             },
         )
         return {
@@ -1523,6 +1547,7 @@ class GatewayEngine(
         user: str,
         ingress: str,
         allow_plate_mismatch: bool | None = None,
+        allow_quality_warnings: bool | None = None,
     ) -> dict[str, Any]:
         session, claim_status = self.state.claim_upload_session_for_assembly(upload_id, user)
         if claim_status == "NOT_FOUND" or session is None:
@@ -1596,6 +1621,10 @@ class GatewayEngine(
                     allow_plate_mismatch=(
                         session.allow_plate_mismatch if allow_plate_mismatch is None
                         else allow_plate_mismatch
+                    ),
+                    allow_quality_warnings=(
+                        session.allow_quality_warnings if allow_quality_warnings is None
+                        else allow_quality_warnings
                     ),
                     requested_remote_name=session.remote_name,
                     storage=session.storage,

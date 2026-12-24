@@ -224,8 +224,8 @@ python3 p2s.py self-update --dir ./tools  # 下载脚本和指南
    - `auto` 读取网关当前登记板。PETG Matte 已标定，PLA / PETG Basic / PETG HF 使用官方基线。切片默认耗材 `petg` 指 PETG Basic。用 `p2s.py profiles list` 查看版本和待确认字段，`p2s.py profiles tolerances --filament petg-matte` 查询配合公差。
    - 冷打板使用 Supertack Plate，遵守板型温度上限（最高 100°C），禁止负 Z 偏置。核对 `slice_audit.json` 的板型、实发床温、Z 和 `profile_resolution`。离线缓存可能记录上次装机板，`--no-gateway-profiles` 使用本机预设并需手动核对板型。
    - `p2s_slice.py --plate` 选择板型，`p2s.py print --plate` 选择 3MF 内的盘号。
-   - 本机工艺微调用 `--set KEY=VALUE`，耗材微调用 `--set-filament KEY=VALUE`。如需后续热更新标定参数（如夏季床温或未来新增 PLA 标定），可通过 `PUT /v1/profiles/overrides` 增量覆写 `state_dir/profiles.override.yaml`，`DELETE /v1/profiles/overrides` 会清除运行时覆盖，恢复部署配置。
-   - 自动合并全部 6 个 P2S 模板、默认关闭 Brim、生成审计报告并提取预览图。
+   - 本机工艺微调用 `--set KEY=VALUE`，耗材微调用 `--set-filament KEY=VALUE`。网关 PETG Matte 结构工况默认已关闭顶面单墙（`only_one_wall_top=0`、`top_one_wall_type="not apply"`，防卧放弧顶/窄筋顶单墙脱丝与微针孔）、限制 `top_surface_speed=100`、`infill_wall_overlap=25%`、`close_fan_the_first_x_layers=1`。如需后续热更新标定参数（如夏季床温或未来新增 PLA 标定），可通过 `PUT /v1/profiles/overrides` 增量覆写 `state_dir/profiles.override.yaml`，`DELETE /v1/profiles/overrides` 会清除运行时覆盖，恢复部署配置。
+   - 自动合并全部 6 个 P2S 模板、默认关闭 Brim、执行模式 B 流式刀路质量门禁（检测卧放弧顶单墙碎锯齿、拱顶长跨度 `Floating vertical shell`、贴底倒角/底弧象脚悬垂、厚底高重叠过挤及 PETG Matte 侧吹/高速顶面）并提取预览图。若触发质量门禁拦截，报告与 `HTTP 422` 会直接返回 `suggested_overrides` 与 `recommended_slice_args` 供一键重切；仅在人工确认当前刀路无碍时才显式传 `--allow-quality-warnings`。
 3. **开打前确认热床已清空**：
    - 如打印机处于 `FINISH` 状态，网关默认要求传入 `--bed-cleared`（即 `bed_cleared_confirmed=true`）；
    - 先抓取实时画面供人或视觉确认床面已空：
@@ -263,6 +263,10 @@ python3 p2s.py self-update --dir ./tools  # 下载脚本和指南
    - 加星防滚动清理/写备注：`python3 p2s.py log pin <run_id> [--note "..."]`、`python3 p2s.py log note <run_id> "..."`
    - 一键导出完整复盘包（含 `CASE.md` + `manifest.json` + `telemetry.jsonl` + `events.jsonl` + `images/*.jpg`）：
      `python3 p2s.py log export <run_id> --out <目标目录>`
+9. **实物质量反馈**
+   - 远端取件后用 `python3 p2s.py feedback submit --latest --verdict minor --defects top_pinhole --region 窄筋 --photo detail.jpg` 上报。可重复传 `--photo`，指定历史任务用 `--run <run_id>`。
+   - 维护者用 `feedback list --open`、`feedback show <id>` 和 `feedback export <id> -o ./exports` 核对照片、切片与遥测，用 `feedback triage <id> --status analyzed --note "待复测"` 记录分析。
+   - 诊断仅供参考。经确认后手动 `PUT /v1/profiles/overrides`，复测通过后用 `feedback resolve <id> --root-cause "顶面速度过高" --profile-revision <版本>` 关联标定版本。
 
 ---
 
@@ -285,7 +289,7 @@ python3 p2s.py self-update --dir ./tools  # 下载脚本和指南
 | `409 PRINTER_LOCKED` | 另一台设备正在执行写操作，等待数秒后重试（**起印命令未知结果时切勿盲目重发，先查 `status`**） |
 | `409 PRINTER_NOT_IDLE` | 打印机正在打印或暂停中，停止发单并回报当前状态 |
 | `409 BED_CLEAR_REQUIRED` | 上一单处于 `FINISH` 态，先拉 `snapshot` 或请用户确认已清床后携带 `--bed-cleared` |
-| `422 SLICE_AUDIT_FAILED` | 检查已登记板型、床温、Z、P2S 模板、上料时间、Brim 和边界。仅在明确允许板组不匹配时使用 `--allow-plate-mismatch`，冷打板超温与负 Z 始终拦截 |
+| `422 SLICE_AUDIT_FAILED` | 检查已登记板型、床温、Z、P2S 模板、上料时间、Brim、边界及模式 B 刀路质量门禁。若含 `quality_failures`，优先按返回的 `recommended_slice_args`（或 `self-update` 拉取最新网关预设）重切；仅在明确确认刀路风险可接受时传 `--allow-quality-warnings`。`--allow-plate-mismatch` 仅放行板组不匹配，冷打板超温与负 Z 始终拦截 |
 | `422 AMS_MATERIAL_MISMATCH` | 所选 AMS 槽位耗材类型与切片不符，更换槽位或在确认为第三方料核实无误时加 `--skip-material-check` |
 """
 
@@ -332,7 +336,7 @@ description: Slice models for Bambu Lab P2S and operate the shared printer throu
 ## Mandatory Safety Rules
 
 1. Inspect printer state before uploading or printing: `python3 p2s.py status --brief`, `errors`, `ams`.
-2. Check the installed plate with `p2s.py plate` and register changes with `p2s.py plate set <plate_id>`. Choose `cold`, `pei`, or a plate ID defined in the gateway's `profiles.yaml`. Use `p2s_slice.py --filament petg-matte --plate auto --scenario structural model.stl --out-dir ./out` for the current calibration. The bundled PETG Matte profile is calibrated. PLA, PETG Basic (the default) and PETG HF use official baselines. Check `slice_audit.json` for `profile_resolution` and any cached plate. Cold plates require Supertack Plate, nonnegative Z trim and the configured bed limit (at most 100°C). Verify all 6 P2S templates, zero Brim by default and `total_load_time > 0`.
+2. Check the installed plate with `p2s.py plate` and register changes with `p2s.py plate set <plate_id>`. Choose `cold`, `pei`, or a plate ID defined in the gateway's `profiles.yaml`. Use `p2s_slice.py --filament petg-matte --plate auto --scenario structural model.stl --out-dir ./out` for the current calibration (defaults include `only_one_wall_top=0` / `top_one_wall_type="not apply"`, `infill_wall_overlap=25%`, `top_surface_speed=100`, `close_fan_the_first_x_layers=1`). The bundled PETG Matte profile is calibrated. PLA, PETG Basic (the default) and PETG HF use official baselines. Check `slice_audit.json` for `profile_resolution` and any cached plate. Cold plates require Supertack Plate, nonnegative Z trim and the configured bed limit (at most 100°C). Verify all 6 P2S templates, zero Brim by default, `total_load_time > 0`, and Mode B G-code quality gate compliance (if blocked with `QUALITY_RISK`, re-slice using the returned `recommended_slice_args`; pass `--allow-quality-warnings` only when explicitly authorized).
 3. Never start a print without explicit user authorization.
 4. When status is `FINISH`, inspect bed via `python3 p2s.py snapshot -o /tmp/bed.jpg` or get user confirmation before passing `--bed-cleared`.
 5. After `print`, re-check `python3 p2s.py status` to verify `gcode_state=RUNNING`.
@@ -342,4 +346,5 @@ description: Slice models for Bambu Lab P2S and operate the shared printer throu
 9. Manage filament inventory via `python3 p2s.py filament {{list,stock,spool,sync}}`.
 10. Manage server-persisted scheduled prints via `python3 p2s.py schedule {{list,get,add,upload,update,cancel,run-now}}` (or `POST/GET/PATCH/DELETE /v1/schedules`; never bypass bed-clear checks or auto-retry ambiguous ACK timeouts).
 11. Inspect & export automatic print black-box recordings (slice parameters, chamber temp/airduct/fan telemetry, semantic HMS events, and go2rtc keyframes) via `python3 p2s.py log {{list,show,health,pin,note,export,delete}}` (or `GET /v1/recordings`).
+12. Report physical quality remotely with `python3 p2s.py feedback submit --latest --verdict minor --defects top_pinhole --photo detail.jpg`. Repeat `--photo` for more views or select a run with `--run <run_id>`. Maintainers use `feedback list --open`, `feedback show <id>`, `feedback export <id>` and `feedback triage <id> --status analyzed`. Treat hints as advisory. After review, apply approved changes via `PUT /v1/profiles/overrides`, retest and record the returned revision with `feedback resolve <id> --root-cause "..." --profile-revision <revision>`.
 """

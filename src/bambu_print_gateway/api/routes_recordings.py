@@ -17,6 +17,23 @@ if TYPE_CHECKING:
     from ..app import GatewayRuntime
 
 
+def recording_bundle_response(
+    runtime: GatewayRuntime, run_id: str, caller: AuthenticatedCaller
+) -> StreamingResponse:
+    zip_path, folder = runtime.engine.get_recording_bundle_zip_file(run_id)
+    return StreamingResponse(
+        iter_file_and_unlink(zip_path),
+        media_type="application/zip",
+        headers={
+            "Content-Length": str(zip_path.stat().st_size),
+            "X-Gateway-Ingress": caller.ingress,
+            "X-Case-Folder": folder,
+            "Content-Disposition": f'attachment; filename="{folder}.zip"',
+        },
+        background=BackgroundTask(zip_path.unlink, missing_ok=True),
+    )
+
+
 def build_recordings_router(
     runtime: GatewayRuntime,
     *,
@@ -94,19 +111,7 @@ def build_recordings_router(
         run_id: str,
         caller: AuthenticatedCaller = Depends(require_caller),
     ) -> StreamingResponse:
-        zip_path, folder = runtime.engine.get_recording_bundle_zip_file(run_id)
-        size = zip_path.stat().st_size
-        return StreamingResponse(
-            iter_file_and_unlink(zip_path),
-            media_type="application/zip",
-            headers={
-                "Content-Length": str(size),
-                "X-Gateway-Ingress": caller.ingress,
-                "X-Case-Folder": folder,
-                "Content-Disposition": f'attachment; filename="{folder}.zip"',
-            },
-            background=BackgroundTask(zip_path.unlink, missing_ok=True),
-        )
+        return recording_bundle_response(runtime, run_id, caller)
 
     @router.patch("/v1/recordings/{run_id}")
     def update_recording(

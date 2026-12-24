@@ -112,6 +112,7 @@ class UploadSession:
     storage: str | None = None
     status: str = "open"
     allow_plate_mismatch: bool = False
+    allow_quality_warnings: bool = False
 
 
 class GatewayStateStore:
@@ -190,6 +191,7 @@ class GatewayStateStore:
                     plate INTEGER NOT NULL,
                     allow_brim INTEGER NOT NULL,
                     allow_plate_mismatch INTEGER NOT NULL DEFAULT 0,
+                    allow_quality_warnings INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     expires_at REAL NOT NULL,
                     storage TEXT,
@@ -203,6 +205,7 @@ class GatewayStateStore:
                 ("upload_sessions", "storage", "storage TEXT"),
                 ("upload_sessions", "status", "status TEXT NOT NULL DEFAULT 'open'"),
                 ("upload_sessions", "allow_plate_mismatch", "allow_plate_mismatch INTEGER NOT NULL DEFAULT 0"),
+                ("upload_sessions", "allow_quality_warnings", "allow_quality_warnings INTEGER NOT NULL DEFAULT 0"),
             ):
                 cols = {
                     str(r["name"])
@@ -410,6 +413,7 @@ class GatewayStateStore:
         ttl_seconds: int,
         storage: str | None = None,
         allow_plate_mismatch: bool = False,
+        allow_quality_warnings: bool = False,
     ) -> UploadSession:
         self.cleanup_expired_sessions()
         upload_id = uuid.uuid4().hex
@@ -422,8 +426,9 @@ class GatewayStateStore:
                 """
                 INSERT INTO upload_sessions (
                     upload_id, owner, printer, remote_name, total_bytes, chunk_size,
-                    expected_sha256, plate, allow_brim, created_at, expires_at, storage, allow_plate_mismatch
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    expected_sha256, plate, allow_brim, created_at, expires_at, storage,
+                    allow_plate_mismatch, allow_quality_warnings
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     upload_id,
@@ -439,6 +444,7 @@ class GatewayStateStore:
                     expires_at,
                     storage,
                     int(allow_plate_mismatch),
+                    int(allow_quality_warnings),
                 ),
             )
         return UploadSession(
@@ -452,6 +458,7 @@ class GatewayStateStore:
             plate=plate,
             allow_brim=allow_brim,
             allow_plate_mismatch=allow_plate_mismatch,
+            allow_quality_warnings=allow_quality_warnings,
             created_at=created_at,
             expires_at=expires_at,
             session_dir=session_dir,
@@ -470,6 +477,7 @@ class GatewayStateStore:
             plate=int(row["plate"]),
             allow_brim=bool(row["allow_brim"]),
             allow_plate_mismatch=bool(row["allow_plate_mismatch"]),
+            allow_quality_warnings=bool(row["allow_quality_warnings"]),
             created_at=row["created_at"],
             expires_at=float(row["expires_at"]),
             session_dir=self.uploads_root / row["upload_id"],

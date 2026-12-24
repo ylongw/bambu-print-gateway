@@ -47,7 +47,17 @@ def client(runtime):
     return TestClient(create_app(runtime), headers={"Authorization": f"Bearer {ALICE_TOKEN}"})
 
 
-def sliced(bed="supertack_plate", temp=55, z="0.03", *, extra="", config="", curr="", fid="GFG03"):
+def sliced(
+    bed="supertack_plate",
+    temp=55,
+    z="0.03",
+    *,
+    extra="",
+    config="",
+    curr="",
+    fid="GFG03",
+    overlap="25%",
+):
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, "w") as archive:
         if bed:
@@ -72,7 +82,7 @@ def sliced(bed="supertack_plate", temp=55, z="0.03", *, extra="", config="", cur
 ; initial_layer_flow_ratio = 1.04
 ; only_one_wall_first_layer = 1
 ; top_surface_pattern = monotonic
-; infill_wall_overlap = 25%
+; infill_wall_overlap = {overlap}
 {config}
 M140 S125
 G29.1 Z-0.1
@@ -130,7 +140,8 @@ def test_matte_structural(client):
     p = result["process_overrides"]
     assert (p["wall_generator"], p["wall_loops"]) == ("arachne", "3")
     assert (p["outer_wall_speed"], p["inner_wall_speed"]) == (["80"] * 3, ["100"] * 3)
-    assert (p["top_surface_pattern"], p["infill_wall_overlap"]) == ("monotonic", "35%")
+    assert (p["top_surface_pattern"], p["infill_wall_overlap"]) == ("monotonic", "25%")
+    assert (p["only_one_wall_top"], p["top_one_wall_type"]) == ("0", "not apply")
 
 
 @pytest.mark.parametrize(
@@ -158,6 +169,49 @@ def test_cold_scenarios(client, scenario, process, outer, inner):
     assert p["initial_layer_speed"] == ["30"] * 3 and p["initial_layer_flow_ratio"] == "1.04"
     assert (p["outer_wall_speed"], p["inner_wall_speed"]) == ([outer] * 3, [inner] * 3)
     assert p["outer_wall_line_width"] == ("0.46" if scenario == "fine" else "0.42")
+    assert p["top_surface_speed"] == ["100"] * 3
+    assert p["internal_solid_infill_speed"] == ["120"] * 3
+    assert p["infill_wall_overlap"] == "25%"
+    assert (p["only_one_wall_top"], p["top_one_wall_type"]) == ("0", "not apply")
+    assert r["filament_overrides"]["close_fan_the_first_x_layers"] == ["1"]
+
+
+def test_scenario_speed_and_top_wall_overrides(client):
+    process = {
+        "top_surface_speed": ["1", "80", "500"],
+        "internal_solid_infill_speed": ["120"] * 3,
+        "only_one_wall_top": "0",
+        "infill_wall_overlap": "35%",
+    }
+
+    def put(values):
+        return client.put(
+            OVERRIDES, json={"scenarios": {"structural": {"process_overrides": values}}}
+        )
+
+    assert put(process).status_code == 200
+    resolved = client.get(RESOLVE, params={"scenario": "fine"}).json()["process_overrides"]
+    assert all(resolved[key] == value for key, value in process.items())
+    assert resolved["top_one_wall_type"] == "not apply"
+    assert put({"only_one_wall_top": "1"}).status_code == 200
+    resolved_one = client.get(RESOLVE, params={"scenario": "fine"}).json()["process_overrides"]
+    assert (resolved_one["only_one_wall_top"], resolved_one["top_one_wall_type"]) == (
+        "1",
+        "all top",
+    )
+    assert put({"top_one_wall_type": "not apply"}).status_code == 200
+    resolved_zero = client.get(RESOLVE, params={"scenario": "fine"}).json()["process_overrides"]
+    assert (resolved_zero["only_one_wall_top"], resolved_zero["top_one_wall_type"]) == (
+        "0",
+        "not apply",
+    )
+    assert put({"only_one_wall_top": "0", "top_one_wall_type": "all top"}).status_code == 422
+    assert put({"top_one_wall_type": "none"}).status_code == 422
+    for key in ("top_surface_speed", "internal_solid_infill_speed"):
+        for bad in (["0"] * 3, ["501"] * 3, ["10.5"] * 3, ["80"], [80] * 3):
+            assert put({key: bad}).status_code == 422
+    for bad in ("2", 1, True, ["1"], None):
+        assert put({"only_one_wall_top": bad}).status_code == 422
 
 
 @pytest.mark.parametrize("filament", ["pla-basic", "gfa01", "petg", "petg_hf"])
@@ -408,13 +462,78 @@ def test_override_merge_hot_reload_and_reset(client, runtime):
     assert r["process_preset"].startswith("0.16")
 
 
+@pytest.mark.parametrize("solid", ["bottom_shell_layers = 6", "sparse_infill_density = 100%"])
+def test_quality_risks_mode_b_gate_and_override(tmp_path, solid):
+    path = tmp_path / "quality.gcode.3mf"
+    config = f"""; {solid}
+; elefant_foot_compensation = 0.15
+; close_fan_the_first_x_layers = nil, 1; 2
+; top_surface_speed = bad; 150, 80
+; internal_solid_infill_speed = 120
+; only_one_wall_top = 1
+; top_shell_layers = 5
+; wall_infill_order = inner/outer/infill
+; wall_sequence = inner/outer
+; outer_wall_line_width = 0.42
+; inner_wall_line_width = 0.45
+; overhang_2_4_speed = 45
+; overhang_3_4_speed = 30
+; overhang_4_4_speed = 15
+; slow_down_layer_time = 8
+; fan_cooling_layer_time = 30"""
+    path.write_bytes(sliced(config=config, overlap="30%", fid="GFG00; GFG03"))
+    report = slice_audit.audit_gcode_3mf(path)
+    assert not report["pass"] and len(report["quality_failures"]) == 2
+    assert report["failures"] == report["quality_failures"]
+    for line in config.splitlines():
+        key, value = line[2:].split(" = ")
+        assert report["process_profile"][key] == value
+    assert len(report["warnings"]) == 3
+    for term in ("Gyroid", "elefant_foot_compensation=0", "80–100 mm/s"):
+        assert any(term in warning for warning in report["warnings"])
+    assert "infill_wall_overlap=25%" in report["suggested_overrides"]
+    assert '--set infill_wall_overlap=25%' in report["recommended_slice_args"]
+    assert '--set-filament close_fan_the_first_x_layers=1' in report["recommended_slice_args"]
+
+    allowed = slice_audit.audit_gcode_3mf(path, allow_quality_warnings=True)
+    assert allowed["pass"] and not allowed["failures"] and not allowed["quality_failures"]
+    assert len(allowed["warnings"]) == 3 and allowed["suggested_overrides"]
+
+
+@pytest.mark.parametrize(
+    "overlap,config,fid",
+    [
+        ("29.9%", "; bottom_shell_layers = 6", "GFG03"),
+        ("35%", "; bottom_shell_layers = 5\n; sparse_infill_density = 99%", "GFG03"),
+        ("35%", "; top_surface_speed = 200", "GFG00"),
+        ("nil", "; top_surface_speed = NaN;inf;broken;149.9", "GFG03"),
+        ("25%", "; elefant_foot_compensation = 0.15\n; close_fan_the_first_x_layers = 1", "GFG03"),
+    ],
+)
+def test_quality_risks_skip_safe_or_unknown_settings(tmp_path, overlap, config, fid):
+    path = tmp_path / "quality.gcode.3mf"
+    path.write_bytes(sliced(config=config, overlap=overlap, fid=fid))
+    report = slice_audit.audit_gcode_3mf(path)
+    assert report["pass"] and not report["warnings"]
+
+
 def test_real_bed_and_petg_warnings(client, tmp_path, capsys):
     client.put(PLATE, json={"plate_id": "custom_cold_b"})
     blob = sliced(extra="  M142 P1 R30 S40", config="; filament_flow_ratio = 0.95")
     r = client.post("/v1/projects/inspect", files={"file": ("test.gcode.3mf", blob)}).json()[
         "audit"
     ]
-    assert r["pass"] and r["textured_plate_temp"] == "70"
+    assert not r["pass"] and len(r["quality_failures"]) == 1 and r["textured_plate_temp"] == "70"
+    assert r["suggested_overrides"] == [
+        "additional_cooling_fan_speed=0",
+        "filament_flow_ratio=0.97",
+    ]
+    r_ok = client.post(
+        "/v1/projects/inspect",
+        files={"file": ("test.gcode.3mf", blob)},
+        data={"allow_quality_warnings": "true"},
+    ).json()["audit"]
+    assert r_ok["pass"] and not r_ok["quality_failures"]
     assert r["plate_group"] == "cold" and r["bed_type_raw"] == "supertack_plate"
     assert r["bed_type"] == "Supertack Plate" and r["bed_temperature_c"] == 55
     assert r["z_offset_mm"] == 0.03 and r["process_profile"]["infill_wall_overlap"] == "25%"
@@ -426,8 +545,12 @@ def test_real_bed_and_petg_warnings(client, tmp_path, capsys):
     path = tmp_path / "test.gcode.3mf"
     path.write_bytes(blob)
     local = p2s_slice.audit_gcode_3mf(path)
+    assert not local["pass"] and len(local["quality_failures"]) == 1
+    assert p2s_slice.audit_gcode_3mf(path, allow_quality_warnings=True)["pass"]
     p2s_slice.print_report(local)
-    assert "bed_type=Supertack Plate (bed 55°C, Z+0.03)" in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert "bed_type=Supertack Plate (bed 55°C, Z+0.03)" in printed
+    assert "SUGGESTED RE-SLICE ARGS:" in printed
     path.write_bytes(
         sliced(
             bed="",

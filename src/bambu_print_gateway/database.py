@@ -30,6 +30,7 @@ def open_sqlite(db_path: Path, *, timeout: float = 15.0) -> Iterator[sqlite3.Con
     conn = sqlite3.connect(db_path, timeout=timeout)
     try:
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
         conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
         _ensure_wal_once(conn, resolved)
         conn.execute("PRAGMA synchronous=NORMAL")

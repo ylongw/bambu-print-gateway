@@ -172,6 +172,11 @@ class RecordingEngineMixin:
                 raise _eng().GatewayError(f"未找到打印记录：{run_id}", status_code=404, code="RECORDING_NOT_FOUND")
             if code == "RECORDING_ACTIVE":
                 raise _eng().GatewayError("该打印记录正在进行中，无法删除", status_code=409, code="RECORDING_ACTIVE")
+            if code == "RECORDING_HAS_OPEN_FEEDBACK":
+                raise _eng().GatewayError(
+                    "该记录有待处理的质量反馈，强制删除会一并清除反馈和照片",
+                    status_code=409, code=code,
+                )
             if code == "RECORDING_PINNED":
                 raise _eng().GatewayError(
                     "该记录已加星保护（pinned），如需删除请先取消加星或传 force=true",

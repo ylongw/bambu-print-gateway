@@ -60,6 +60,8 @@ class _ActiveRunContext:
     last_state: str = ""
     last_stage_en: str = ""
     last_layer: int = 0
+    layer_stream_synced: bool = False
+    total_layers_from_running: bool = False
     last_progress: int = 0
     last_speed: str | None = None
     last_airduct_mode: int | None = None
@@ -596,6 +598,11 @@ class PrintRecorder:
             gcode_state = str(merged.get("gcode_state") or "").strip().upper()
             if not gcode_state:
                 return
+            if gcode_state == "PREPARE":
+                # A subsequent RUNNING delta may omit both counters. Never carry the
+                # previous print's PREPARE values forward into that merged packet.
+                merged.pop("layer_num", None)
+                merged.pop("total_layer_num", None)
 
             # Reconcile any orphaned 'recording' row from a previous process run on first message.
             if not st.boot_reconciled:
@@ -608,9 +615,8 @@ class PrintRecorder:
             if st.active is None:
                 if gcode_state in ACTIVE_GCODE_STATES:
                     # Distinguish brand-new start vs attaching mid-print on initial boot
-                    attached = st.prev_gcode_state is None and (
-                        (_safe_int(merged.get("layer_num")) or 0) > 1
-                        or (_safe_int(merged.get("mc_percent", merged.get("percent"))) or 0) > 3
+                    attached = st.prev_gcode_state is None and gcode_state != "PREPARE" and (
+                        (_safe_int(merged.get("mc_percent", merged.get("percent"))) or 0) > 3
                         or gcode_state == "PAUSE"
                     )
                     self._start_new_run(
@@ -706,8 +712,8 @@ class PrintRecorder:
             and meta["task_name_clean"] == manifest.get("task_name_clean")
             and (now_ep - created_epoch) < 86400 * 3
         )
+        act = self._rebuild_context_from_manifest(manifest, created_epoch, now_ep)
         if gcode_state in ACTIVE_GCODE_STATES and same_task:
-            act = self._rebuild_context_from_manifest(manifest, created_epoch, now_ep)
             st.active = act
             self._record_event(
                 act,
@@ -715,7 +721,7 @@ class PrintRecorder:
                 ts_iso=ts_iso,
                 event_type="recorder_resumed",
                 message="网关重启后无缝续录同一打印任务",
-                merged=merged,
+                merged={**merged, "layer_num": act.last_layer},
             )
             self._update_active_run(printer_name, entry, st, merged, now_ep, ts_iso, bg_tasks)
             return
@@ -731,6 +737,10 @@ class PrintRecorder:
             manifest["final_gcode_state"] = "FAILED"
         else:
             manifest["status"] = "interrupted"
+        if same_task and gcode_state in ("FINISH", "FAILED"):
+            manifest["final_layer"], manifest["total_layers"] = self._terminal_layers(
+                act, merged, finished=gcode_state == "FINISH"
+            )
         manifest["finished_at"] = ts_iso
         manifest["duration_seconds"] = max(0, int(now_ep - created_epoch))
         self.store.append_event(
@@ -759,6 +769,9 @@ class PrintRecorder:
     ) -> _ActiveRunContext:
         stats = manifest.get("stats") or {}
         captured = {str(f.get("kind")) for f in (manifest.get("frames") or []) if f.get("kind")}
+        if manifest.get("final_gcode_state") == "PREPARE":
+            manifest["final_layer"] = 0
+            manifest["total_layers"] = _safe_int((manifest.get("slice_audit") or {}).get("layers")) or 0
         act = _ActiveRunContext(
             run_id=str(manifest["run_id"]),
             printer=str(manifest["printer"]),
@@ -768,6 +781,10 @@ class PrintRecorder:
             last_telemetry_epoch=0.0,
             last_state=str(manifest.get("final_gcode_state") or ""),
             last_layer=int(manifest.get("final_layer") or 0),
+            layer_stream_synced=bool(manifest.get("attached_mid_print") or manifest.get("final_layer")),
+            total_layers_from_running=bool(
+                manifest.get("final_gcode_state") == "RUNNING" and manifest.get("total_layers")
+            ),
             last_progress=int(manifest.get("final_progress_percent") or 0),
             captured_milestones=captured,
             error_frame_count=sum(
@@ -806,6 +823,49 @@ class PrintRecorder:
         # Only treat as a brand new job if progress or layer reset (prevents false splits on late metadata)
         return (cur_prog + 15 < active.last_progress) or (cur_layer <= 1 and active.last_layer > 3)
 
+    @staticmethod
+    def _sync_layers(
+        act: _ActiveRunContext,
+        merged: dict[str, Any],
+        state: str,
+        progress: int,
+        *,
+        initial: bool = False,
+    ) -> dict[str, Any]:
+        """Use the same trusted counters for the manifest, events, telemetry and frames."""
+        layer = _safe_int(merged.get("layer_num"))
+        reported = _safe_int(merged.get("total_layer_num")) or 0
+        expected = _safe_int((act.manifest.get("slice_audit") or {}).get("layers")) or 0
+        total = act.manifest.get("total_layers") or expected
+        if state == "RUNNING" and reported > 0:
+            # A total-only correction can arrive several packets after the layer reset.
+            # Don't let an out-of-range layer validate its own stale total.
+            early_correction = not expected and progress <= 5 and (layer or 0) <= total
+            if (
+                not act.total_layers_from_running
+                or not total
+                or reported == expected
+                or early_correction
+            ):
+                total = reported
+        elif act.manifest.get("attached_mid_print") and not total:
+            total = reported
+        act.manifest["total_layers"] = total
+
+        limit = expected or total
+        if layer is None or layer < 0 or state == "PREPARE":
+            layer = act.last_layer
+        elif state == "RUNNING":
+            if layer <= 1 or (not initial and progress > 0 and layer <= limit):
+                act.layer_stream_synced = True
+        if limit > 0 and layer > limit and progress <= 5:
+            layer = act.last_layer
+        if not act.layer_stream_synced:
+            layer = 0
+        elif state == "RUNNING" and reported > 0:
+            act.total_layers_from_running = True
+        return {**merged, "layer_num": layer, "total_layer_num": total}
+
     def _start_new_run(
         self,
         printer_name: str,
@@ -822,8 +882,6 @@ class PrintRecorder:
         meta = self._resolve_job_metadata(printer_name, merged)
         _, _, start_ams = _extract_ams_env(merged)
         gcode_state = str(merged.get("gcode_state") or "PREPARE").upper()
-        cur_layer = _safe_int(merged.get("layer_num")) or 0
-        total_layers = _safe_int(merged.get("total_layer_num")) or 0
         cur_prog = _safe_int(merged.get("mc_percent", merged.get("percent"))) or 0
 
         # If matched to gateway active_job started_at, preserve original started_at while marking recorded_from
@@ -866,8 +924,8 @@ class PrintRecorder:
                 "duration_seconds": max(0, int(now_ep - started_epoch)),
                 "recorded_seconds": 0,
                 "final_gcode_state": gcode_state,
-                "final_layer": cur_layer,
-                "total_layers": total_layers,
+                "final_layer": 0,
+                "total_layers": 0,
                 "final_progress_percent": cur_prog,
                 "slice_audit": meta["slice_audit"],
                 "start_ams": start_ams,
@@ -898,6 +956,19 @@ class PrintRecorder:
             entry,
         )
 
+        act = _ActiveRunContext(
+            run_id=run_id,
+            printer=printer_name,
+            manifest=manifest,
+            created_epoch=now_ep,
+            started_epoch=started_epoch,
+            last_state=gcode_state,
+            layer_stream_synced=attached_mid_print or (gcode_state == "RUNNING" and cur_prog > 3),
+            last_progress=cur_prog,
+        )
+        merged = self._sync_layers(act, merged, gcode_state, cur_prog, initial=True)
+        cur_layer = manifest["final_layer"] = merged["layer_num"]
+        total_layers = manifest["total_layers"]
         self.store.create_run(manifest, created_epoch=now_ep)
 
         # Copy cached plate preview PNG immediately if present locally (zero printer I/O)
@@ -923,16 +994,6 @@ class PrintRecorder:
                     )
                 )
 
-        act = _ActiveRunContext(
-            run_id=run_id,
-            printer=printer_name,
-            manifest=manifest,
-            created_epoch=now_ep,
-            started_epoch=started_epoch,
-            last_state=gcode_state,
-            last_layer=cur_layer,
-            last_progress=cur_prog,
-        )
         # If attached mid-print, mark already-passed milestones so we don't fire stale shots
         if attached_mid_print:
             if cur_layer >= 2:
@@ -1003,9 +1064,11 @@ class PrintRecorder:
 
         gcode_state = str(merged.get("gcode_state") or "").upper()
         _, stage_en, stage_zh = _stage_info(merged)
-        cur_layer = _safe_int(merged.get("layer_num")) or 0
-        total_layers = _safe_int(merged.get("total_layer_num")) or 0
         cur_prog = _safe_int(merged.get("mc_percent", merged.get("percent"))) or 0
+        previous_total = act.manifest.get("total_layers")
+        merged = self._sync_layers(act, merged, gcode_state, cur_prog)
+        cur_layer = merged["layer_num"]
+        total_layers = merged["total_layer_num"]
         mode_cur, _ = _extract_airduct(merged)
         spd_lvl = _safe_int(merged.get("spd_lvl"))
         speed_name = _SPEED_NAMES.get(spd_lvl) if spd_lvl is not None else None
@@ -1013,11 +1076,20 @@ class PrintRecorder:
         bed_target = _safe_float(merged.get("bed_target_temper"))
         _, active_slot_label, _ = _extract_active_slot(merged)
 
-        # Backfill task/total_layers if initial PREPARE packet didn't have them yet
-        manifest_dirty = False
-        if total_layers > 0 and not act.manifest.get("total_layers"):
-            act.manifest["total_layers"] = total_layers
-            manifest_dirty = True
+        manifest_dirty = previous_total != total_layers
+        start_ams = act.manifest.get("start_ams") or {}
+        first_slot = start_ams.get("active_slot")
+        # Slot selection and its tray inventory can arrive in separate deltas.
+        if active_slot_label and first_slot in (None, active_slot_label) and (
+            first_slot is None or (first_slot != "EXT" and not start_ams.get("active_tray"))
+        ):
+            _, _, live_ams = _extract_ams_env(merged)
+            if first_slot is None or live_ams["active_tray"]:
+                live_ams = _redact_safe(live_ams, entry)
+                for key in ("active_slot_num", "active_slot", "active_unit", "active_tray"):
+                    start_ams[key] = live_ams[key]
+                act.manifest["start_ams"] = start_ams
+                manifest_dirty = True
         if cur_layer != act.last_layer or cur_prog != act.last_progress:
             act.manifest["final_layer"] = max(cur_layer, int(act.manifest.get("final_layer") or 0))
             act.manifest["final_progress_percent"] = max(
@@ -1032,6 +1104,7 @@ class PrintRecorder:
 
         # 1. State transition (e.g. PREPARE -> RUNNING, RUNNING -> PAUSE, PAUSE -> RUNNING)
         if gcode_state != act.last_state:
+            act.manifest["final_gcode_state"] = gcode_state
             telemetry_reason = "state"
             if gcode_state == "PAUSE":
                 act.manifest["stats"]["pause_count"] = int(act.manifest["stats"].get("pause_count") or 0) + 1
@@ -1293,7 +1366,7 @@ class PrintRecorder:
         gcode_state: str,
     ) -> tuple[str, str]:
         if gcode_state == "FINISH":
-            return "finished", f"打印正常完工（L{act.last_layer}/{act.manifest.get('total_layers') or act.last_layer}）"
+            return "finished", "打印正常完工"
 
         err_summary = summarize_printer_errors_from_status(
             {"print": merged},
@@ -1319,6 +1392,29 @@ class PrintRecorder:
             return "finished", "任务已完工并回到待机"
         return "cancelled", f"任务在 {act.last_progress}% 处结束并回到待机"
 
+    @staticmethod
+    def _terminal_layers(
+        act: _ActiveRunContext, merged: dict[str, Any], *, finished: bool
+    ) -> tuple[int, int]:
+        total = act.manifest.get("total_layers") or 0
+        layer = _safe_int(merged.get("layer_num")) or 0
+        reported = _safe_int(merged.get("total_layer_num")) or 0
+        expected = _safe_int((act.manifest.get("slice_audit") or {}).get("layers")) or 0
+        if (
+            finished
+            and reported > 0
+            and (not total or reported == expected or (not expected and reported == layer))
+        ):
+            total = reported
+        previous = int(act.manifest.get("final_layer") or 0) if act.layer_stream_synced else 0
+        if not act.layer_stream_synced and not finished:
+            layer = 0
+        # Discard impossible high-water marks left in pre-fix open manifests.
+        valid = [
+            value for value in (previous, layer) if value >= 0 and (not total or value <= total)
+        ]
+        return max(valid, default=0), total
+
     def _finalize_active_run(
         self,
         printer_name: str,
@@ -1338,10 +1434,14 @@ class PrintRecorder:
             return None
 
         gcode_state = str(merged.get("gcode_state") or "").upper()
-        cur_layer = _safe_int(merged.get("layer_num")) or act.last_layer
+        cur_layer, total = self._terminal_layers(act, merged, finished=terminal_status == "finished")
+        act.manifest["total_layers"] = total
         cur_prog = _safe_int(merged.get("mc_percent", merged.get("percent"))) or act.last_progress
         if terminal_status == "finished":
             cur_prog = 100
+        if gcode_state == "FINISH":
+            reason_msg += f"（L{cur_layer}/{total or cur_layer}）"
+        merged = {**merged, "layer_num": cur_layer, "total_layer_num": total}
 
         sample = self._record_telemetry(
             act, entry, merged, reason="finish", ts_iso=ts_iso, now_ep=now_ep
@@ -1353,7 +1453,7 @@ class PrintRecorder:
         act.manifest["duration_seconds"] = max(0, int(now_ep - act.started_epoch))
         act.manifest["recorded_seconds"] = max(0, int(now_ep - act.created_epoch))
         act.manifest["final_gcode_state"] = gcode_state
-        act.manifest["final_layer"] = max(cur_layer, int(act.manifest.get("final_layer") or 0))
+        act.manifest["final_layer"] = cur_layer
         act.manifest["final_progress_percent"] = cur_prog
         if terminal_status in ("failed", "cancelled", "interrupted"):
             act.manifest["abnormal"] = True

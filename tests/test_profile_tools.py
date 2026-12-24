@@ -78,6 +78,8 @@ def test_main_merges_presets_and_writes_audit(gateway, tmp_path, monkeypatch, ca
         "30%",
         "--set",
         "wall_loops=5",
+        "--set",
+        "infill_wall_overlap=35%",
         "--set-filament",
         "filament_flow_ratio=0.99",
         "--set-filament",
@@ -92,6 +94,8 @@ def test_main_merges_presets_and_writes_audit(gateway, tmp_path, monkeypatch, ca
     ]
     assert machine["curr_bed_type"] == process["curr_bed_type"] == "Supertack Plate"
     assert process["wall_loops"] == "5" and process["outer_wall_speed"] == ["80"] * 3
+    assert process["only_one_wall_top"] == "0" and process["top_one_wall_type"] == "not apply"
+    assert process["infill_wall_overlap"] == "35%"
     assert process["brim_type"] == "no_brim" and process["brim_width"] == "0"
     assert (
         process["sparse_infill_density"] == "30%" and process["initial_layer_flow_ratio"] == "1.04"
@@ -124,6 +128,9 @@ def test_cache_scoped_to_query_and_explicit_offline(gateway, tmp_path, monkeypat
     result = resolve()
     assert result["process_name"].startswith("0.16") and cache.is_file()
     assert result["filament_overrides"][0]["overhang_fan_threshold"] == ["50%"]
+    assert result["filament_overrides"][0]["close_fan_the_first_x_layers"] == ["1"]
+    assert result["process_overrides"]["top_surface_speed"] == ["100"] * 3
+    assert result["process_overrides"]["internal_solid_infill_speed"] == ["120"] * 3
     assert resolve("--bed-temp", "52")["filament_overrides"][0]["supertack_plate_temp"] == ["52"]
 
     def offline(*a):

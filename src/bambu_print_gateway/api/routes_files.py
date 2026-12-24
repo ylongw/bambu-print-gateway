@@ -170,6 +170,7 @@ def build_files_router(
         plate: int = Form(default=1),
         allow_brim: bool = Form(default=False),
         allow_plate_mismatch: bool = Form(default=False),
+        allow_quality_warnings: bool = Form(default=False),
         caller: AuthenticatedCaller = Depends(require_caller),
     ) -> dict[str, Any]:
         temp_path = await spool_upload_to_tempfile(
@@ -186,6 +187,7 @@ def build_files_router(
                     plate=plate,
                     allow_brim=allow_brim,
                     allow_plate_mismatch=allow_plate_mismatch,
+                    allow_quality_warnings=allow_quality_warnings,
                 )
             return ok_payload(caller, result)
         finally:
@@ -199,6 +201,7 @@ def build_files_router(
         plate: int = Form(default=1),
         allow_brim: bool = Form(default=False),
         allow_plate_mismatch: bool = Form(default=False),
+        allow_quality_warnings: bool = Form(default=False),
         storage: str | None = Form(default=None),
         caller: AuthenticatedCaller = Depends(require_caller),
     ) -> dict[str, Any]:
@@ -219,6 +222,7 @@ def build_files_router(
                     plate=plate,
                     allow_brim=allow_brim,
                     allow_plate_mismatch=allow_plate_mismatch,
+                    allow_quality_warnings=allow_quality_warnings,
                     storage=storage,
                 )
             return ok_payload(caller, result)
@@ -249,6 +253,7 @@ def build_files_router(
             plate=body.plate,
             allow_brim=body.allow_brim,
             allow_plate_mismatch=body.allow_plate_mismatch,
+            allow_quality_warnings=body.allow_quality_warnings,
             ttl_seconds=runtime.config.server.upload_session_ttl_seconds,
             storage=resolved_storage,
         )
@@ -336,6 +341,7 @@ def build_files_router(
     async def upload_complete(
         upload_id: str,
         allow_plate_mismatch: bool | None = Query(default=None),
+        allow_quality_warnings: bool | None = Query(default=None),
         caller: AuthenticatedCaller = Depends(require_caller),
     ) -> dict[str, Any]:
         async with heavy_op_sem:
@@ -343,6 +349,7 @@ def build_files_router(
                 runtime.engine.assemble_and_upload_session,
                 upload_id=upload_id,
                 allow_plate_mismatch=allow_plate_mismatch,
+                allow_quality_warnings=allow_quality_warnings,
                 user=caller.username,
                 ingress=caller.ingress,
             )

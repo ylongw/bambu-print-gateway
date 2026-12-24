@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import html
+import json
+import re
 import tempfile
 import zipfile
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ..state import now_cst_iso
 from .extractors import _AIRDUCT_MODE_ZH, _STATUS_ZH, _slugify_case_part, is_safe_frame_name
@@ -15,7 +18,47 @@ if TYPE_CHECKING:
     from .store import RecordingStore
 
 
-def render_case_markdown(store: RecordingStore, run_id: str) -> str | None:
+def _markdown_text(value: str) -> str:
+    text = html.escape(" ".join(value.splitlines()), quote=False)
+    return re.sub(r"([\\`\[\]|*])", r"\\\1", text)
+
+
+def _feedback_section(items: list[dict[str, Any]]) -> list[str]:
+    lines = ["## 实物质量反馈（端侧/人工上报）", ""]
+    for item in items:
+        feedback_id = item["feedback_id"]
+        lines.extend(
+            [
+                f"### `{feedback_id}` · {item['verdict']} · {item['triage_status']}",
+                "",
+                f"- 上报人 {_markdown_text(item['submitted_by'])} · 来源 {_markdown_text(item['source_host']) or '未填写'} · {item['created_at']}",
+            ]
+        )
+        if item["defects"]:
+            lines.append("- 缺陷 " + "、".join(item["defects"]))
+        for label, key in (
+            ("区域", "region"),
+            ("Z (mm)", "z_mm"),
+            ("实物备注", "note"),
+            ("分析", "triage_note"),
+            ("根因", "root_cause"),
+            ("案例", "case_ref"),
+            ("标定版本", "applied_profile_revision"),
+        ):
+            if item[key]:
+                lines.append(f"- {label} {_markdown_text(item[key])}")
+        for hint in item["diagnostic_hints"]:
+            lines.append(f"- 诊断建议 {_markdown_text(hint)}")
+        for photo in item["photos"]:
+            filename = photo["filename"]
+            lines.append(f"- [{filename}](images/feedback/{feedback_id}/{filename})")
+        lines.append("")
+    return lines
+
+
+def render_case_markdown(
+    store: RecordingStore, run_id: str, *, feedback: list[dict[str, Any]] | None = None
+) -> str | None:
     detail = store.get_run(run_id, include_events=True, include_telemetry=False)
     if detail is None:
         return None
@@ -47,7 +90,7 @@ def render_case_markdown(store: RecordingStore, run_id: str) -> str | None:
                 p
                 for p in (
                     active_tray.get("name") or active_tray.get("type"),
-                    active_tray.get("color_name"),
+                    active_tray.get("color_name") or active_tray.get("color_hex"),
                     f"({active_tray.get('filament_id')})" if active_tray.get("filament_id") else "",
                 )
                 if p
@@ -89,6 +132,9 @@ def render_case_markdown(store: RecordingStore, run_id: str) -> str | None:
         ("回抽", "retraction_length"),
         ("擦拭", "wipe_distance"),
         ("填充", None),
+        ("填充与墙重叠", "infill_wall_overlap"),
+        ("顶面速度", "top_surface_speed"),
+        ("底壳层数", "bottom_shell_layers"),
         ("减少穿越", "reduce_crossing_wall"),
     ):
         if label == "外壁/内壁速":
@@ -103,8 +149,14 @@ def render_case_markdown(store: RecordingStore, run_id: str) -> str | None:
             pat, den = pp.get("sparse_infill_pattern"), pp.get("sparse_infill_density")
             if pat or den:
                 slice_bits.append(f"填充={pat or '?'} {den or ''}".strip())
-        elif key and pp.get(key) is not None:
-            slice_bits.append(f"{label}={pp[key]}")
+        elif key:
+            value = pp.get(key)
+            if key in ("retraction_length", "wipe_distance"):
+                override = pp.get(f"filament_{key}")
+                if override is not None and str(override).strip().lower() not in ("", "nil"):
+                    value = override
+            if value is not None:
+                slice_bits.append(f"{label}={value}")
     if not slice_bits and sa:
         if sa.get("nozzle_temperature"):
             slice_bits.append(f"喷嘴={sa['nozzle_temperature']}°C")
@@ -196,15 +248,17 @@ def render_case_markdown(store: RecordingStore, run_id: str) -> str | None:
             lines.append(f"- ![{note}](images/{fname})")
             lines.append("")
 
-    lines.extend(
-        [
+    if feedback is None and hasattr(store, "feedback_store"):
+        feedback = store.feedback_store.for_run(run_id)
+    if feedback:
+        lines.extend(_feedback_section(feedback))
+    else:
+        lines.extend([
             "### 手机补拍实物特写（待补充）",
             "- 如有微断、破洞、拉丝或局部悬垂缺陷，请将手机近拍照片放入 `images/` 并在此补充好区/坏区对比。",
             "",
-            "## 3. 事件时间线与遥测反查",
-            "",
-        ]
-    )
+        ])
+    lines.extend(["## 3. 事件时间线与遥测反查", ""])
     if not events:
         lines.append("- 无关键状态事件记录。")
     else:
@@ -235,7 +289,8 @@ def build_bundle_zip_file(store: RecordingStore, run_id: str) -> tuple[Path, str
     if detail is None:
         return None
     m = detail["recording"]
-    case_md = store.render_case_markdown(run_id) or ""
+    feedback = store.feedback_store.for_run(run_id)
+    case_md = render_case_markdown(store, run_id, feedback=feedback) or ""
     rdir = store.run_dir(run_id)
     started_date = str(m.get("started_at") or "")[:10] or now_cst_iso()[:10]
     slug = _slugify_case_part(str(m.get("task_name_clean") or m.get("task_name_raw") or "print"))
@@ -250,6 +305,13 @@ def build_bundle_zip_file(store: RecordingStore, run_id: str) -> tuple[Path, str
     try:
         with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("CASE.md", case_md.encode("utf-8"))
+            if feedback:
+                zf.writestr("feedback.json", json.dumps(feedback, indent=2, ensure_ascii=False))
+                for item in feedback:
+                    for photo in item["photos"]:
+                        filename = photo["filename"]
+                        path = store.feedback_store.photo_path(item, filename)
+                        zf.write(path, arcname=f"images/feedback/{item['feedback_id']}/{filename}")
             for fname in ("manifest.json", "events.jsonl", "telemetry.jsonl"):
                 fpath = rdir / fname
                 if fpath.is_file():
@@ -257,7 +319,7 @@ def build_bundle_zip_file(store: RecordingStore, run_id: str) -> tuple[Path, str
             frames_dir = rdir / "frames"
             if frames_dir.is_dir():
                 for img in sorted(frames_dir.iterdir()):
-                    if img.is_file() and is_safe_frame_name(img.name):
+                    if img.is_file() and not img.is_symlink() and is_safe_frame_name(img.name):
                         zf.write(img, arcname=f"images/{img.name}")
     except BaseException:
         tmp_path.unlink(missing_ok=True)

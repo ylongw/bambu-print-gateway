@@ -10,11 +10,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from . import __version__
 from .agent_assets import get_tool_sha256
 from .api.routes_agent import build_agent_router
+from .api.routes_feedback import build_feedback_router
 from .api.routes_filaments import build_filaments_router
 from .api.routes_files import build_files_router
 from .api.routes_jobs import build_jobs_router
@@ -24,6 +27,7 @@ from .api.routes_recordings import build_recordings_router
 from .api.routes_schedules import build_schedules_router
 from .config import GatewayConfig
 from .engine import GatewayEngine, GatewayError
+from .feedback import FeedbackError
 from .profiles import ProfileError
 from .security import (
     AuthenticatedCaller,
@@ -135,6 +139,22 @@ def create_app(runtime: GatewayRuntime, *, ingress: str = "lan") -> FastAPI:
             payload["detail"] = exc.detail
         return JSONResponse(status_code=exc.status_code, content=payload)
 
+    @app.exception_handler(FeedbackError)
+    async def _handle_feedback_error(_request: Request, exc: FeedbackError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"ok": False, "time": now_cst_iso(), "error": str(exc), "code": exc.code},
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def _handle_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+        if request.url.path.startswith("/v1/feedback"):
+            # Validation errors otherwise echo submitted notes, labels and multipart data.
+            return await _handle_feedback_error(
+                request, FeedbackError("质量反馈参数无效", "INVALID_FEEDBACK")
+            )
+        return await request_validation_exception_handler(request, exc)
+
     @app.exception_handler(ProfileError)
     async def _handle_profile_error(request: Request, exc: ProfileError) -> JSONResponse:
         return await _handle_gateway_error(
@@ -180,5 +200,6 @@ def create_app(runtime: GatewayRuntime, *, ingress: str = "lan") -> FastAPI:
     app.include_router(build_schedules_router(runtime, require_caller=require_caller))
     app.include_router(build_filaments_router(runtime, require_caller=require_caller))
     app.include_router(build_recordings_router(runtime, require_caller=require_caller))
+    app.include_router(build_feedback_router(runtime, require_caller=require_caller))
 
     return app

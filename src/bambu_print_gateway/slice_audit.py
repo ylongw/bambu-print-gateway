@@ -17,10 +17,16 @@ from typing import Any
 
 from .tools.p2s_slice import (
     AuditError,
+    _ToolpathQualityTracker,
     bed_report,
+    format_recommended_slice_args,
     plate_failures,
+    quality_issues,
     read_plate_bed,
     scan_bed_command,
+)
+from .tools.p2s_slice import (
+    max_profile_value as max_profile_value,
 )
 
 MAX_GCODE_MEMBER_BYTES = 256 * 1024 * 1024
@@ -39,6 +45,21 @@ _PROCESS_PROFILE_KEYS: tuple[str, ...] = (
     "initial_layer_print_height",
     "wall_generator",
     "wall_loops",
+    "bottom_shell_layers",
+    "top_shell_layers",
+    "top_surface_speed",
+    "internal_solid_infill_speed",
+    "only_one_wall_top",
+    "top_one_wall_type",
+    "wall_infill_order",
+    "wall_sequence",
+    "outer_wall_line_width",
+    "inner_wall_line_width",
+    "overhang_2_4_speed",
+    "overhang_3_4_speed",
+    "overhang_4_4_speed",
+    "slow_down_layer_time",
+    "fan_cooling_layer_time",
     "outer_wall_speed",
     "inner_wall_speed",
     "sparse_infill_density",
@@ -105,10 +126,6 @@ _ALL_KV_KEYS = _PROCESS_PROFILE_SET | _HEADER_META_KEYS
 _KV_LINE_RE = re.compile(r"^;\s*([a-zA-Z0-9_]+)\s*=\s*(.+)$")
 _LAYERS_RE = re.compile(r"^;\s*total layer number:\s*(\d+)")
 _TIME_RE = re.compile(r"^;\s*model printing time:\s*([^;]+);\s*total estimated time:\s*(.+)")
-_MOVE_CMD_RE = re.compile(r"^G[01]\s+([^;]+)")
-_X_RE = re.compile(r"(?:^|\s)X(-?[0-9]+(?:\.[0-9]+)?)")
-_Y_RE = re.compile(r"(?:^|\s)Y(-?[0-9]+(?:\.[0-9]+)?)")
-_E_POS_RE = re.compile(r"(?:^|\s)E([0-9]*\.[0-9]+|[1-9][0-9]*)")
 _M620_S_RE = re.compile(r"\bM620\s+S\d+A\b")
 _M621_S_RE = re.compile(r"\bM621\s+S\d+A\b")
 _T_SLOT_RE = re.compile(r"^T\d+\b")
@@ -134,6 +151,18 @@ def _strip_gcode_val(raw: str | None) -> str | None:
     return val or None
 
 
+_FEEDBACK_SKIP_RISK_IDS = frozenset({"aux_fan", "default_flow", "prime_line_proximity"})
+
+
+def quality_risks(profile: dict[str, Any], *, petg_matte: bool) -> dict[str, str]:
+    """Shared diagnostic rules for current slices and recording manifests."""
+    return {
+        item["id"]: item["message"]
+        for item in quality_issues(profile, petg_matte=petg_matte)
+        if item["id"] not in _FEEDBACK_SKIP_RISK_IDS
+    }
+
+
 def _scan_gcode_lines(lines: Iterable[str]) -> dict[str, Any]:
     """Single-pass streaming G-code scanner with O(1) memory."""
     kv_meta: dict[str, str] = {}
@@ -142,11 +171,7 @@ def _scan_gcode_lines(lines: Iterable[str]) -> dict[str, Any]:
     estimated_time: str | None = None
 
     in_config_block = False
-    in_model = False
-    x_min: float | None = None
-    x_max: float | None = None
-    y_min: float | None = None
-    y_max: float | None = None
+    tracker = _ToolpathQualityTracker()
 
     found_tokens: set[str] = set()
     has_m620_s = False
@@ -168,7 +193,7 @@ def _scan_gcode_lines(lines: Iterable[str]) -> dict[str, Any]:
         if line.startswith(";"):
             if line.startswith("; CONFIG_BLOCK_START"):
                 in_config_block = True
-                in_model = False
+                tracker.in_model = False
                 continue
             if line.startswith("; CONFIG_BLOCK_END"):
                 in_config_block = False
@@ -181,10 +206,7 @@ def _scan_gcode_lines(lines: Iterable[str]) -> dict[str, Any]:
                     in_end_gcode = True
                 if "FEATURE: Brim" in line or ";TYPE:Brim" in line or "; TYPE:Brim" in line:
                     brim_hits += 1
-                if line.startswith("; FEATURE:") or line.startswith(";TYPE:") or line.startswith("; TYPE:"):
-                    feat = line.split(":", 1)[1].strip()
-                    in_model = feat not in ("Custom", "Prime tower", "Skirt", "Brim")
-                    continue
+                tracker.on_comment(line)
 
             if layers_val is None and "total layer number" in line:
                 ml = _LAYERS_RE.match(line)
@@ -218,20 +240,7 @@ def _scan_gcode_lines(lines: Iterable[str]) -> dict[str, Any]:
             scan_bed_command(line, profile)
             continue
         if first_ch == "G":
-            if in_model and "E" in line and ("X" in line or "Y" in line):
-                mm = _MOVE_CMD_RE.match(line)
-                if mm:
-                    body = mm.group(1)
-                    if _E_POS_RE.search(body):
-                        mx = _X_RE.search(body)
-                        my = _Y_RE.search(body)
-                        if mx and my:
-                            xv = float(mx.group(1))
-                            yv = float(my.group(1))
-                            x_min = xv if x_min is None else min(x_min, xv)
-                            x_max = xv if x_max is None else max(x_max, xv)
-                            y_min = yv if y_min is None else min(y_min, yv)
-                            y_max = yv if y_max is None else max(y_max, yv)
+            tracker.on_command(line)
             continue
 
         if first_ch == "M":
@@ -259,9 +268,15 @@ def _scan_gcode_lines(lines: Iterable[str]) -> dict[str, Any]:
                         has_aux_m142 = True
                     if cleaned_cmd and len(m142_set) < 12:
                         m142_set.add(cleaned_cmd)
-            elif not has_aux_m106 and line.startswith(("M106 ", "M106\t")):
+            elif line.startswith(("M106 ", "M106\t")):
+                tracker.on_command(line)
                 # P2S also uses P2 for start-up filtration and post-print air purification.
-                if not in_end_gcode and "filter fan" not in line.lower() and _M106_P2_RE.match(line):
+                if (
+                    not has_aux_m106
+                    and not in_end_gcode
+                    and "filter fan" not in line.lower()
+                    and _M106_P2_RE.match(line)
+                ):
                     has_aux_m106 = True
         elif first_ch == "T":
             if line == "T0" or line.startswith(("T0 ", "T0\t", "T0;")):
@@ -278,16 +293,7 @@ def _scan_gcode_lines(lines: Iterable[str]) -> dict[str, Any]:
         profile["emitted_m142"] = m142_cmds[:12]
     profile["emitted_aux_fan"] = has_aux_m106 or has_aux_m142
 
-    xy_bounds = (
-        {
-            "x_min": round(x_min, 2),
-            "x_max": round(x_max, 2),
-            "y_min": round(y_min, 2),
-            "y_max": round(y_max, 2),
-        }
-        if x_min is not None and x_max is not None and y_min is not None and y_max is not None
-        else None
-    )
+    xy_bounds = tracker.finalize_into_profile(profile)
 
     return {
         "kv_meta": kv_meta,
@@ -361,6 +367,7 @@ def audit_gcode_3mf(
     forbid_brim: bool = True,
     active_plate: dict | None = None,
     allow_plate_mismatch: bool = False,
+    allow_quality_warnings: bool = False,
 ) -> dict[str, Any]:
     """Validate a sliced .gcode.3mf before uploading or starting a print (streaming O(1) RAM)."""
     if not path.is_file() or path.stat().st_size <= 0:
@@ -521,13 +528,20 @@ def audit_gcode_3mf(
     bed = bed_report(raw_bed, profile)
     plate_errors = plate_failures(bed, active_plate, allow_plate_mismatch)
     failures.extend(plate_errors)
-    ids = [s.strip().upper() for s in re.split(r"[;,]", filament_ids_gc or "")]
-    if "PETG" in filament_types and "GFG03" in ids:
-        if profile["emitted_aux_fan"]:
-            warnings.append("检测到 PETG Matte 启用了侧吹辅助风，易引发细薄壁冷脆破洞")
-        flows = re.split(r"[;,]", profile.get("filament_flow_ratio", ""))
-        if any(fid == "GFG03" and flow.strip() == "0.95" for fid, flow in zip(ids, flows)):
-            warnings.append("PETG Matte 使用官方默认流量 0.95，请核对网关中该耗材的标定流量")
+    ids = [s.strip().upper() for s in re.split(r"[;,]", filament_ids_gc or "") if s.strip()]
+    petg_matte = "PETG" in filament_types and "GFG03" in ids
+    issues = quality_issues(profile, petg_matte=petg_matte, filament_ids=ids)
+    warnings.extend(item["message"] for item in issues)
+    quality_failures = (
+        []
+        if allow_quality_warnings
+        else [f"QUALITY_RISK {item['message']}" for item in issues if item["blocking"]]
+    )
+    failures.extend(quality_failures)
+    suggested_overrides = list(
+        dict.fromkeys(ov for item in issues for ov in item.get("suggested_overrides", ()))
+    )
+    recommended_slice_args = format_recommended_slice_args(suggested_overrides)
 
     used_g_total = round(sum(float(f.get("used_g", 0.0) or 0.0) for f in filaments_info), 2)
     report: dict[str, Any] = {
@@ -543,6 +557,9 @@ def audit_gcode_3mf(
         "textured_plate_temp": bed_temp,
         **bed,
         "plate_failures": plate_errors,
+        "quality_failures": quality_failures,
+        "suggested_overrides": suggested_overrides,
+        "recommended_slice_args": recommended_slice_args,
         "layers": scanned["layers"],
         "used_g": used_g_total,
         "estimated_time": scanned["estimated_time"],

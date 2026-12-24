@@ -65,3 +65,204 @@ def test_corrupt_zip_raises_error(tmp_path: Path):
     corrupt.write_bytes(b"not a zip archive")
     with pytest.raises(SliceAuditError):
         audit_gcode_3mf(corrupt)
+
+
+def _build_dome_and_overhang_gcode(*, top_one_wall_type: str = "all top") -> str:
+    lines = [
+        "; CONFIG_BLOCK_START",
+        "; printer_model = Bambu Lab P2S",
+        "; nozzle_diameter = 0.4",
+        "; filament_type = PETG",
+        "; filament_ids = GFG03",
+        "; elefant_foot_compensation = 0.15",
+        "; close_fan_the_first_x_layers = 3",
+        "; sparse_infill_density = 15%",
+        "; only_one_wall_top = " + ("0" if top_one_wall_type == "not apply" else "1"),
+        f"; top_one_wall_type = {top_one_wall_type}",
+        "; CONFIG_BLOCK_END",
+        ";===== P2S start gcode =====",
+        "M620 M",
+        "M620 S0A",
+        "T0",
+        "M621 S0A",
+        "M140 S70",
+        "M106 S0",
+        "; CHANGE_LAYER",
+        "; Z_HEIGHT: 0.2",
+        "; start printing object, unique label id: 101",
+        "; FEATURE: Outer wall",
+        "G0 X95.0 Y.85",
+        "G1 X145.0 Y.85 E1.2",
+        "G1 X145.0 Y20.85 E1.8",
+        "G1 X95.0 Y20.85 E3.0",
+        "; stop printing object, unique label id: 101",
+        "; CHANGE_LAYER",
+        "; Z_HEIGHT: 0.4",
+        "; start printing object, unique label id: 101",
+        "; FEATURE: Outer wall",
+        "G0 X95.0 Y.48",
+        "G1 X145.0 Y.48 E1.2",
+        "G1 X145.0 Y21.22 E1.8",
+        "G1 X95.0 Y21.22 E3.0",
+        "; stop printing object, unique label id: 101",
+    ]
+    # Simulate 5 symmetric dome crown step-in layers along Y (0.60 mm inward on both sides each layer)
+    y0, y1 = 2.0, 19.0
+    for idx in range(5):
+        y0 += 0.60
+        y1 -= 0.60
+        lines.extend(
+            [
+                "; CHANGE_LAYER",
+                f"; Z_HEIGHT: {14.0 + idx * 0.2:.2f}",
+                "M106 P0 S112",
+                "; start printing object, unique label id: 101",
+                "; FEATURE: Outer wall",
+                f"G0 X95.0 Y{y0:.2f}",
+                f"G1 X145.0 Y{y0:.2f} E1.2",
+                f"G1 X145.0 Y{y1:.2f} E1.6",
+                f"G1 X95.0 Y{y1:.2f} E2.8",
+            ]
+        )
+        if idx == 3:
+            lines.extend(
+                [
+                    "; FEATURE: Floating vertical shell",
+                    "G0 X50.0 Y10.5",
+                    "G1 X145.0 Y10.5 E2.9",
+                ]
+            )
+        if idx == 4:
+            lines.append("; FEATURE: Top surface")
+            for k in range(90):
+                xk = 96.0 + k * 0.4
+                lines.append(f"G0 X{xk:.2f} Y{y0 + 0.3:.2f}")
+                lines.append(f"G1 X{xk + 0.3:.2f} Y{y0 + 1.4:.2f} E0.04")
+        lines.append("; stop printing object, unique label id: 101")
+    return "\n".join(lines) + "\n"
+
+
+def test_toolpath_detectors_leading_zero_and_upload_gate(make_config, tmp_path, monkeypatch):
+    import hashlib
+    import io
+    import json
+    import zipfile
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from bambu_print_gateway import engine
+    from bambu_print_gateway.app import GatewayRuntime, create_app
+    from bambu_print_gateway.tools import p2s_client, p2s_slice
+
+    from .conftest import ALICE_TOKEN
+
+    def pack(path: Path, gcode: str) -> Path:
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("Metadata/plate_1.json", json.dumps({"bed_type": "textured_plate"}))
+            zf.writestr(
+                "Metadata/slice_info.config",
+                '<config><plate><metadata key="index" value="1"/><metadata key="outside" value="false"/>'
+                '<filament id="1" type="PETG" used_g="5" total_load_time="26"/></plate></config>',
+            )
+            zf.writestr("Metadata/plate_1.gcode", gcode)
+        return path
+
+    risky = pack(tmp_path / "axle_risky.gcode.3mf", _build_dome_and_overhang_gcode(top_one_wall_type="all top"))
+    report = audit_gcode_3mf(risky)
+    assert report["xy_bounds_mm"]["y_min"] == 0.48
+    assert report["pass"] is False
+    assert len(report["quality_failures"]) == 3
+    for ov in (
+        "elefant_foot_compensation=0",
+        "close_fan_the_first_x_layers=1",
+        "only_one_wall_top=0",
+        "top_one_wall_type=not apply",
+        "sparse_infill_density=25%",
+    ):
+        assert ov in report["suggested_overrides"]
+    assert any("前排料线" in w for w in report["warnings"])
+
+    local = p2s_slice.audit_gcode_3mf(risky)
+    assert local["pass"] is False and len(local["quality_failures"]) == 3
+    assert p2s_slice.audit_gcode_3mf(risky, allow_quality_warnings=True)["pass"] is True
+
+    # When top_one_wall_type = not apply, curved_top_one_wall must NOT trigger
+    fixed_top = pack(
+        tmp_path / "axle_multiwall.gcode.3mf",
+        _build_dome_and_overhang_gcode(top_one_wall_type="not apply"),
+    )
+    rep_fixed = audit_gcode_3mf(fixed_top)
+    assert "only_one_wall_top=0" not in rep_fixed["suggested_overrides"]
+
+    # Verify HTTP /v1/projects/upload & chunked upload & p2s_client Mode B gate + override
+    runtime = GatewayRuntime.from_config(make_config(cf_enabled=False))
+    entries = []
+    monkeypatch.setattr(engine, "list_storage_entries", lambda *a, **kw: entries)
+    monkeypatch.setattr(
+        engine,
+        "upload_and_verify_model",
+        lambda lan, p, name, **kw: (
+            entries.append({"name": name, "path": "/userdata/" + name, "size": p.stat().st_size}) or {}
+        ),
+    )
+    app_client = TestClient(
+        create_app(runtime), headers={"Authorization": f"Bearer {ALICE_TOKEN}"}
+    )
+
+    blocked = app_client.post(
+        "/v1/projects/upload", files={"file": ("axle.gcode.3mf", risky.read_bytes())}
+    )
+    assert blocked.status_code == 422
+    b_json = blocked.json()
+    assert b_json["code"] == "SLICE_AUDIT_FAILED"
+    assert "--allow-quality-warnings" in b_json["hint"]
+    assert "only_one_wall_top=0" in b_json["detail"]["suggested_overrides"]
+    assert "--set" in b_json["detail"]["recommended_slice_args"]
+
+    # Chunked upload respects allow_quality_warnings on init
+    blob = risky.read_bytes()
+    init_ok = app_client.post(
+        "/v1/uploads/init",
+        json={
+            "filename": "axle.gcode.3mf",
+            "total_bytes": len(blob),
+            "sha256": hashlib.sha256(blob).hexdigest(),
+            "allow_quality_warnings": True,
+        },
+    ).json()
+    uid = init_ok["upload_id"]
+    assert app_client.put(f"/v1/uploads/{uid}/chunks/0", content=blob).is_success
+    assert app_client.post(f"/v1/uploads/{uid}/complete").status_code == 200
+
+    # CLI p2s_client surfaces detail.recommended_slice_args on block and succeeds with --allow-quality-warnings
+    class _Conn:
+        def request(self, method, path, body=None, headers=None):
+            self.resp = app_client.request(method, path, headers=headers, content=body)
+
+        def getresponse(self):
+            buf = io.BytesIO(self.resp.content)
+            return SimpleNamespace(
+                status=self.resp.status_code,
+                getheaders=self.resp.headers.items,
+                read=buf.read,
+            )
+
+        def close(self):
+            pass
+
+    cfg = p2s_client.ClientConfig("https://gateway.example.com", token=ALICE_TOKEN)
+    monkeypatch.setattr(p2s_client, "load_client_config", lambda *a, **kw: cfg)
+    monkeypatch.setattr(p2s_client.GatewayClient, "_open_connection", lambda *a, **kw: _Conn())
+
+    err_buf = io.StringIO()
+    monkeypatch.setattr("sys.stderr", err_buf)
+    assert p2s_client.main(["--route", "wan", "upload", str(risky)]) == 1
+    err_payload = json.loads(err_buf.getvalue())
+    assert err_payload["code"] == "SLICE_AUDIT_FAILED"
+    assert "only_one_wall_top=0" in err_payload["detail"]["recommended_slice_args"]
+
+    out_buf = io.StringIO()
+    monkeypatch.setattr("sys.stdout", out_buf)
+    assert p2s_client.main(["--route", "wan", "upload", str(risky), "--allow-quality-warnings"]) == 0
+    assert json.loads(out_buf.getvalue())["audit"]["pass"] is True
