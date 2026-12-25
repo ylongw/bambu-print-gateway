@@ -26,6 +26,7 @@ import http.client
 import json
 import math
 import os
+import plistlib
 import re
 import shlex
 import shutil
@@ -1605,6 +1606,89 @@ def audit_gcode_3mf(
     }
 
 
+BAMBU_MACOS_BUNDLE_ID = "com.bambulab.bambu-studio"
+_macos_state_restoration_checked = False
+
+
+def ensure_macos_no_state_restoration() -> None:
+    """Disable macOS AppKit Window Restoration for BambuStudio CLI runs.
+
+    BambuStudio CLI invokes glfwInit() -> +[NSApplication sharedApplication] on macOS
+    to render plate thumbnails, which enters AppKit StateRestoration (talagentd) without
+    ever running -[NSApplication run] or -[NSApplication terminate:]. After any single
+    crash, AppKit latches into an endless blocking "Reopen windows?" modal prompt on
+    every subsequent headless slice unless ApplePersistenceIgnoreState is enabled.
+    """
+    global _macos_state_restoration_checked
+    if sys.platform != "darwin" or _macos_state_restoration_checked:
+        return
+    plist_path = Path.home() / "Library" / "Preferences" / f"{BAMBU_MACOS_BUNDLE_ID}.plist"
+    try:
+        if plist_path.is_file():
+            prefs = plistlib.loads(plist_path.read_bytes())
+            if (
+                isinstance(prefs, dict)
+                and prefs.get("ApplePersistenceIgnoreState") is True
+                and prefs.get("NSQuitAlwaysKeepsWindows") is False
+            ):
+                _macos_state_restoration_checked = True
+                return
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        pass
+
+    defaults_bin = shutil.which("defaults") or "/usr/bin/defaults"
+    ok = True
+    for key, val in (
+        ("ApplePersistenceIgnoreState", "true"),
+        ("NSQuitAlwaysKeepsWindows", "false"),
+    ):
+        try:
+            res = subprocess.run(
+                [defaults_bin, "write", BAMBU_MACOS_BUNDLE_ID, key, "-bool", val],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if res.returncode != 0:
+                ok = False
+        except (OSError, subprocess.SubprocessError):
+            ok = False
+    if ok:
+        _macos_state_restoration_checked = True
+
+
+def validate_slicer_inputs(inputs: list[Path]) -> None:
+    """Catch malformed Bambu 3MF inputs before BambuStudio CLI segfaults (SIGSEGV)."""
+    for path in inputs:
+        if path.suffix.lower() != ".3mf":
+            continue
+        try:
+            with zipfile.ZipFile(path, "r") as zf:
+                names = set(zf.namelist())
+                if "Metadata/model_settings.config" in names:
+                    if "Metadata/project_settings.config" not in names:
+                        raise AuditError(
+                            f"3MF 输入 {path.name} 含 Metadata/model_settings.config 但缺少 "
+                            "Metadata/project_settings.config"
+                            "（直接传给 BambuStudio CLI 会触发空指针 SIGSEGV 崩溃）"
+                        )
+                    raw = zf.read("Metadata/project_settings.config")
+                    try:
+                        parsed = json.loads(raw.decode("utf-8-sig"))
+                    except (UnicodeDecodeError, ValueError) as exc:
+                        raise AuditError(
+                            f"3MF 输入 {path.name} 的 Metadata/project_settings.config "
+                            f"JSON 解析失败：{exc}"
+                        ) from exc
+                    if not isinstance(parsed, dict):
+                        raise AuditError(
+                            f"3MF 输入 {path.name} 的 Metadata/project_settings.config "
+                            "必须是 JSON 对象"
+                        )
+        except zipfile.BadZipFile as exc:
+            raise AuditError(f"3MF 输入 {path.name} 不是有效的 ZIP 归档：{exc}") from exc
+
+
 def run_bambu_studio(
     inputs: list[Path],
     *,
@@ -1617,6 +1701,8 @@ def run_bambu_studio(
     orient: int,
     skip_modified_gcodes: bool,
 ) -> None:
+    ensure_macos_no_state_restoration()
+    validate_slicer_inputs(inputs)
     bambu_bin = find_bambu_studio_bin()
     out_3mf.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="p2s-slice-") as td:
@@ -1644,8 +1730,20 @@ def run_bambu_studio(
         proc = subprocess.run(cmd, cwd=tmp, capture_output=True, text=True)
         built = tmp / out_3mf.name
         if proc.returncode != 0 or not built.exists():
+            hint = ""
+            if proc.returncode == -6 and sys.platform == "darwin":
+                hint = (
+                    "\nHINT: SIGABRT (-6) on macOS usually means BambuStudio CLI's glfwInit() "
+                    "was blocked from WindowServer/LaunchServices in a sandboxed or non-GUI session."
+                )
+            elif proc.returncode == -11:
+                hint = (
+                    "\nHINT: SIGSEGV (-11) in BambuStudio CLI usually indicates a malformed input "
+                    "3MF (e.g. missing Metadata/project_settings.config) or filament-only keys "
+                    "placed in process.json."
+                )
             raise RuntimeError(
-                f"BambuStudio failed (exit {proc.returncode}).\n"
+                f"BambuStudio failed (exit {proc.returncode}).{hint}\n"
                 f"--- STDERR (tail) ---\n{proc.stderr[-1500:]}\n"
                 f"--- STDOUT (tail) ---\n{proc.stdout[-1500:]}"
             )
@@ -1934,6 +2032,11 @@ def main(argv: list[str] | None = None) -> int:
         k, v = parse_set_override(item)
         if k == "curr_bed_type" or "_plate_temp" in k:
             parser.error("Use --bed or --bed-temp for bed settings.")
+        if k in _FILAMENT_OVERRIDE_KEYS or k in ("filament_colour", "default_filament_colour"):
+            parser.error(
+                f"{k!r} is a filament-scoped setting; "
+                f"use --set-filament {item!r} instead of --set."
+            )
         if not args.allow_brim and k in ("brim_type", "brim_width"):
             parser.error(f"Refusing --set {item!r} without --allow-brim.")
         overrides[k] = v

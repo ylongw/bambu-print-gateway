@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
+import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -344,3 +347,156 @@ def test_client_mismatch_flags(gateway, tmp_path, monkeypatch, capsys):
             assert params["allow_plate_mismatch"] == "true"
         if path in ("/v1/uploads/init", "/v1/jobs/start"):
             assert params["allow_plate_mismatch"] is True
+
+
+def test_ensure_macos_no_state_restoration_fast_path_and_write(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(tool, "_macos_state_restoration_checked", False)
+    monkeypatch.setattr(tool.sys, "platform", "linux")
+    calls = []
+    monkeypatch.setattr(
+        tool.subprocess,
+        "run",
+        lambda cmd, **kw: calls.append(cmd) or SimpleNamespace(returncode=0),
+    )
+    tool.ensure_macos_no_state_restoration()
+    assert not calls
+
+    # macOS with missing plist triggers two `defaults write` calls, then caches
+    monkeypatch.setattr(tool.sys, "platform", "darwin")
+    monkeypatch.setattr(tool.shutil, "which", lambda name: "/usr/bin/defaults")
+    tool.ensure_macos_no_state_restoration()
+    assert calls == [
+        [
+            "/usr/bin/defaults",
+            "write",
+            tool.BAMBU_MACOS_BUNDLE_ID,
+            "ApplePersistenceIgnoreState",
+            "-bool",
+            "true",
+        ],
+        [
+            "/usr/bin/defaults",
+            "write",
+            tool.BAMBU_MACOS_BUNDLE_ID,
+            "NSQuitAlwaysKeepsWindows",
+            "-bool",
+            "false",
+        ],
+    ]
+    calls.clear()
+    tool.ensure_macos_no_state_restoration()
+    assert not calls
+
+    # Fast-path when plist already disables AppKit state restoration
+    monkeypatch.setattr(tool, "_macos_state_restoration_checked", False)
+    plist_path = tmp_path / "Library/Preferences" / f"{tool.BAMBU_MACOS_BUNDLE_ID}.plist"
+    plist_path.parent.mkdir(parents=True)
+    plist_path.write_bytes(
+        plistlib.dumps({"ApplePersistenceIgnoreState": True, "NSQuitAlwaysKeepsWindows": False})
+    )
+    tool.ensure_macos_no_state_restoration()
+    assert not calls and tool._macos_state_restoration_checked
+
+
+def test_validate_slicer_inputs_and_filament_set_guard(tmp_path, capsys):
+    # Plain non-Bambu 3MF and valid Bambu 3MF pass
+    plain = tmp_path / "plain.3mf"
+    with zipfile.ZipFile(plain, "w") as zf:
+        zf.writestr("3D/3dmodel.model", "<model/>")
+    good = tmp_path / "good.3mf"
+    with zipfile.ZipFile(good, "w") as zf:
+        zf.writestr("Metadata/model_settings.config", "<config/>")
+        zf.writestr("Metadata/project_settings.config", '{"wall_loops": "2"}')
+    tool.validate_slicer_inputs([plain, good])
+
+    # Bambu 3MF missing Metadata/project_settings.config is blocked pre-flight
+    missing = tmp_path / "missing.3mf"
+    with zipfile.ZipFile(missing, "w") as zf:
+        zf.writestr("Metadata/model_settings.config", "<config/>")
+    with pytest.raises(tool.AuditError, match="Metadata/project_settings.config"):
+        tool.validate_slicer_inputs([missing])
+
+    # Invalid JSON / non-object project_settings.config / bad zip are blocked
+    bad_json = tmp_path / "bad_json.3mf"
+    with zipfile.ZipFile(bad_json, "w") as zf:
+        zf.writestr("Metadata/model_settings.config", "<config/>")
+        zf.writestr("Metadata/project_settings.config", "{not-json")
+    with pytest.raises(tool.AuditError, match="JSON 解析失败"):
+        tool.validate_slicer_inputs([bad_json])
+
+    non_dict = tmp_path / "non_dict.3mf"
+    with zipfile.ZipFile(non_dict, "w") as zf:
+        zf.writestr("Metadata/model_settings.config", "<config/>")
+        zf.writestr("Metadata/project_settings.config", "[]")
+    with pytest.raises(tool.AuditError, match="JSON 对象"):
+        tool.validate_slicer_inputs([non_dict])
+
+    corrupt = tmp_path / "corrupt.3mf"
+    corrupt.write_bytes(b"not a zip")
+    with pytest.raises(tool.AuditError, match="ZIP"):
+        tool.validate_slicer_inputs([corrupt])
+
+    # Filament-scoped keys in --set are rejected before slicing
+    stl = tmp_path / "part.stl"
+    stl.touch()
+    for bad_opt in ('filament_colour=["#FFFFFF"]', "filament_flow_ratio=0.97"):
+        with pytest.raises(SystemExit) as exc_info:
+            tool.main(
+                [
+                    str(stl),
+                    "--out-dir",
+                    str(tmp_path / "out"),
+                    "--no-gateway-profiles",
+                    "--set",
+                    bad_opt,
+                ]
+            )
+        assert exc_info.value.code == 2
+        assert "--set-filament" in capsys.readouterr().err
+
+
+def test_run_bambu_studio_crash_hints(tmp_path, monkeypatch):
+    stl = tmp_path / "part.stl"
+    stl.touch()
+    dummy = tmp_path / "cfg.json"
+    dummy.write_text("{}")
+    monkeypatch.setattr(tool, "ensure_macos_no_state_restoration", lambda: None)
+    monkeypatch.setattr(tool, "find_bambu_studio_bin", lambda: Path("/usr/bin/true"))
+    monkeypatch.setattr(tool.sys, "platform", "darwin")
+
+    monkeypatch.setattr(
+        tool.subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(returncode=-6, stdout="", stderr=""),
+    )
+    with pytest.raises(RuntimeError, match="WindowServer/LaunchServices"):
+        tool.run_bambu_studio(
+            [stl],
+            machine_json=dummy,
+            process_json=dummy,
+            filament_jsons=[dummy],
+            out_3mf=tmp_path / "out.gcode.3mf",
+            slice_plate=True,
+            arrange=1,
+            orient=0,
+            skip_modified_gcodes=False,
+        )
+
+    monkeypatch.setattr(
+        tool.subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(returncode=-11, stdout="", stderr=""),
+    )
+    with pytest.raises(RuntimeError, match="project_settings.config"):
+        tool.run_bambu_studio(
+            [stl],
+            machine_json=dummy,
+            process_json=dummy,
+            filament_jsons=[dummy],
+            out_3mf=tmp_path / "out.gcode.3mf",
+            slice_plate=True,
+            arrange=1,
+            orient=0,
+            skip_modified_gcodes=False,
+        )
