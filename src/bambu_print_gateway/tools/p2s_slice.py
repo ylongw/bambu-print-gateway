@@ -233,6 +233,8 @@ _GCODE_E_POS_RE = re.compile(
     r"(?:^|\s)E\+?(?:0*\.[0-9]*[1-9][0-9]*|[1-9][0-9]*(?:\.[0-9]*)?)"
 )
 _GCODE_FAN_S_RE = re.compile(rf"(?:P0\s+)?S({_GCODE_NUM})")
+_GCODE_T_SLOT_RE = re.compile(r"^T(\d+)\b")
+_SUPPORT_FEATURES = frozenset({"Support", "Support interface", "Support transition"})
 _FILAMENT_OVERRIDE_KEYS = frozenset(
     {
         "close_fan_the_first_x_layers",
@@ -321,7 +323,23 @@ class _ToolpathQualityTracker:
         self.dome_fvs_max = 0.0
         self.prime_line_min_y = 999.0
 
+        self.cur_tool: int | None = None
+        self.filament_swaps = 0
+        self.active_tools: set[int] = set()
+        self.cur_layer_obj_tools: dict[str, set[int]] = {}
+        self.avoidable_swap_layers = 0
+        self.avoidable_swap_obj_count = 0
+
     def flush_layer(self) -> None:
+        if self.cur_layer_obj_tools:
+            if all(len(ts) == 1 for ts in self.cur_layer_obj_tools.values()):
+                layer_tools: set[int] = set().union(*self.cur_layer_obj_tools.values())
+                if len(layer_tools) >= 2:
+                    self.avoidable_swap_layers += 1
+                    if len(self.cur_layer_obj_tools) > self.avoidable_swap_obj_count:
+                        self.avoidable_swap_obj_count = len(self.cur_layer_obj_tools)
+            self.cur_layer_obj_tools = {}
+
         if (
             self.top_tot_cur >= 20
             and self.top_short_cur / self.top_tot_cur >= 0.65
@@ -405,6 +423,15 @@ class _ToolpathQualityTracker:
 
     def on_command(self, line: str) -> None:
         first_ch = line[0]
+        if first_ch == "T":
+            if mt := _GCODE_T_SLOT_RE.match(line):
+                slot = int(mt.group(1))
+                if 0 <= slot < 255:
+                    if self.cur_tool is not None and slot != self.cur_tool:
+                        self.filament_swaps += 1
+                    self.cur_tool = slot
+                    self.active_tools.add(slot)
+            return
         if first_ch == "M" and line.startswith(("M106 ", "M106\t")):
             if "P" not in line or "P0" in line:
                 if mf := _GCODE_FAN_S_RE.search(line):
@@ -440,6 +467,15 @@ class _ToolpathQualityTracker:
                 if max(px, nx) >= 98.0 and min(px, nx) <= 142.0:
                     self.prime_line_min_y = min(self.prime_line_min_y, py, ny)
                 oid = self.cur_obj
+                if (
+                    oid != "0"
+                    and self.cur_tool is not None
+                    and self.cur_feat not in _SUPPORT_FEATURES
+                    and (len(self.cur_layer_obj_tools) < 64 or oid in self.cur_layer_obj_tools)
+                ):
+                    ts = self.cur_layer_obj_tools.setdefault(oid, set())
+                    if len(ts) < 16:
+                        ts.add(self.cur_tool)
                 ol = self.cur_obj_layer if oid != "0" else (self.cur_layer or 1)
                 if self.cur_feat in ("Outer wall", "Overhang wall") and dist > 0.0:
                     if len(self.cur_obj_outer) < 64 or oid in self.cur_obj_outer:
@@ -504,6 +540,12 @@ class _ToolpathQualityTracker:
             profile["toolpath_dome_fvs_mm"] = round(self.dome_fvs_max, 1)
         if self.prime_line_min_y < 2.0:
             profile["toolpath_prime_min_y_mm"] = round(self.prime_line_min_y, 2)
+        if self.filament_swaps > 0:
+            profile["toolpath_filament_swaps"] = self.filament_swaps
+            profile["toolpath_active_tools"] = len(self.active_tools)
+        if self.avoidable_swap_layers > 0:
+            profile["toolpath_avoidable_swap_layers"] = self.avoidable_swap_layers
+            profile["toolpath_avoidable_swap_objects"] = self.avoidable_swap_obj_count
 
         if (
             self.x_min is not None
@@ -707,6 +749,29 @@ def quality_issues(
                     "建议排盘往 +Y 平移 ≥5–10mm。"
                 ),
                 "suggested_overrides": [],
+            }
+        )
+
+    avoidable_layers = int(profile.get("toolpath_avoidable_swap_layers") or 0)
+    filament_swaps = int(profile.get("toolpath_filament_swaps") or 0)
+    active_tools = max(2, int(profile.get("toolpath_active_tools") or 0))
+    print_seq = str(profile.get("print_sequence") or "").strip().lower()
+    if print_seq != "by object" and avoidable_layers >= 2 and filament_swaps > active_tools - 1:
+        obj_cnt = max(2, int(profile.get("toolpath_avoidable_swap_objects") or 2))
+        issues.append(
+            {
+                "id": "avoidable_by_layer_swaps",
+                "blocking": True,
+                "message": (
+                    f"检测到同盘混排 {obj_cnt} 个独立纯色零件但采用按层打印，引发 {avoidable_layers} 层、"
+                    f"共 {filament_swaps} 次无意义换色冲刷。独立多色小件若满足打印头避让间距"
+                    "（P2S XY 半径 72mm、导杆高 32.5mm），请改用按对象打印（print_sequence='by object'、"
+                    "enable_prime_tower=0）；若放不下避让间距，请直接拆分为纯色独立分盘，禁止强塞一盘按层换色。"
+                ),
+                "suggested_overrides": [
+                    "print_sequence=by object",
+                    "enable_prime_tower=0",
+                ],
             }
         )
 
@@ -1238,6 +1303,8 @@ _LOCAL_QUALITY_KEYS = frozenset(
         "top_one_wall_type",
         "wall_loops",
         "wall_generator",
+        "print_sequence",
+        "enable_prime_tower",
     }
 )
 _LOCAL_M106_P2_RE = re.compile(r"^M106\s+P2\s+S([1-9]\d*)\b")
@@ -1335,6 +1402,8 @@ def audit_gcode_3mf(
                     if line.startswith(("M140", "M190", "G29.1", "m140", "m190", "g29.1")):
                         scan_bed_command(line, bed_profile)
                     elif line[0] == "G":
+                        tracker.on_command(line)
+                    elif line[0] == "T":
                         tracker.on_command(line)
                     elif line.startswith(("M142 ", "M142\t")):
                         cleaned_cmd = re.sub(r"\s+", " ", line.split(";", 1)[0]).strip()

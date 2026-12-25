@@ -266,3 +266,186 @@ def test_toolpath_detectors_leading_zero_and_upload_gate(make_config, tmp_path, 
     monkeypatch.setattr("sys.stdout", out_buf)
     assert p2s_client.main(["--route", "wan", "upload", str(risky), "--allow-quality-warnings"]) == 0
     assert json.loads(out_buf.getvalue())["audit"]["pass"] is True
+
+
+def test_avoidable_by_layer_multicolor_swaps_blocked_while_by_object_and_inlays_pass(
+    make_config, tmp_path, monkeypatch
+):
+    import json
+    import zipfile
+
+    from fastapi.testclient import TestClient
+
+    from bambu_print_gateway import engine
+    from bambu_print_gateway.app import GatewayRuntime, create_app
+    from bambu_print_gateway.tools import p2s_slice
+
+    from .conftest import ALICE_TOKEN
+
+    def pack_multicolor(path: Path, gcode: str) -> Path:
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("Metadata/plate_1.json", json.dumps({"bed_type": "textured_plate"}))
+            zf.writestr(
+                "Metadata/slice_info.config",
+                '<config><plate><metadata key="index" value="1"/><metadata key="outside" value="false"/>'
+                '<filament id="1" type="PETG" used_g="15" total_load_time="26"/>'
+                '<filament id="2" type="PETG" used_g="5" total_load_time="26"/></plate></config>',
+            )
+            zf.writestr("Metadata/plate_1.gcode", gcode)
+        return path
+
+    header_by_layer = [
+        "; CONFIG_BLOCK_START",
+        "; printer_model = Bambu Lab P2S",
+        "; nozzle_diameter = 0.4",
+        "; filament_type = PETG;PETG",
+        "; print_sequence = by layer",
+        "; only_one_wall_top = 0",
+        "; top_one_wall_type = not apply",
+        "; CONFIG_BLOCK_END",
+        ";===== P2S start gcode =====",
+        "M620 M",
+        "M620 S0A",
+        "T0",
+        "M621 S0A",
+        "M140 S70",
+    ]
+
+    # 1) Independent single-color objects (110=T0, 120=T1) sliced by layer across 4 layers -> BLOCKED
+    by_layer_lines = list(header_by_layer)
+    cur_t = 0
+    for layer in range(4):
+        by_layer_lines.extend(["; CHANGE_LAYER", f"; Z_HEIGHT: {0.2 * (layer + 1):.1f}"])
+        objs = ((110, 0, 20.0), (120, 1, 160.0)) if layer % 2 == 0 else ((120, 1, 160.0), (110, 0, 20.0))
+        for oid, tool, x0 in objs:
+            if tool != cur_t:
+                by_layer_lines.extend([f"M620 S{tool}A", f"T{tool}", f"M621 S{tool}A"])
+                cur_t = tool
+            by_layer_lines.extend(
+                [
+                    f"; start printing object, unique label id: {oid}",
+                    "; FEATURE: Outer wall",
+                    f"G0 X{x0:.1f} Y20.0",
+                    f"G1 X{x0 + 20.0:.1f} Y20.0 E0.8",
+                    f"; stop printing object, unique label id: {oid}",
+                ]
+            )
+    by_layer_lines.append("T65535")
+    bad_combo = pack_multicolor(tmp_path / "combo_bylayer.gcode.3mf", "\n".join(by_layer_lines) + "\n")
+
+    rep_bad = audit_gcode_3mf(bad_combo)
+    assert rep_bad["pass"] is False
+    assert len(rep_bad["quality_failures"]) == 1
+    assert "无意义换色冲刷" in rep_bad["quality_failures"][0]
+    assert rep_bad["process_profile"]["toolpath_avoidable_swap_layers"] == 4
+    assert rep_bad["process_profile"]["toolpath_filament_swaps"] == 4
+    assert rep_bad["suggested_overrides"] == ["print_sequence=by object", "enable_prime_tower=0"]
+    assert "--set 'print_sequence=by object'" in rep_bad["recommended_slice_args"]
+
+    local_bad = p2s_slice.audit_gcode_3mf(bad_combo)
+    assert local_bad["pass"] is False and len(local_bad["quality_failures"]) == 1
+    assert p2s_slice.audit_gcode_3mf(bad_combo, allow_quality_warnings=True)["pass"] is True
+
+    # 2) Same 2 independent single-color objects sliced 'by object' (1 swap total) -> PASS
+    by_obj_lines = [
+        ln.replace("by layer", "by object") for ln in header_by_layer
+    ]
+    for layer in range(3):
+        by_obj_lines.extend(
+            [
+                "; CHANGE_LAYER",
+                f"; Z_HEIGHT: {0.2 * (layer + 1):.1f}",
+                "; start printing object, unique label id: 110",
+                "; FEATURE: Outer wall",
+                "G0 X20.0 Y20.0",
+                "G1 X40.0 Y20.0 E0.8",
+                "; stop printing object, unique label id: 110",
+            ]
+        )
+    by_obj_lines.extend(["M620 S1A", "T1", "M621 S1A"])
+    for layer in range(3):
+        by_obj_lines.extend(
+            [
+                "; CHANGE_LAYER",
+                f"; Z_HEIGHT: {0.2 * (layer + 1):.1f}",
+                "; start printing object, unique label id: 120",
+                "; FEATURE: Outer wall",
+                "G0 X180.0 Y20.0",
+                "G1 X200.0 Y20.0 E0.8",
+                "; stop printing object, unique label id: 120",
+            ]
+        )
+    by_obj_lines.append("T65535")
+    good_byobj = pack_multicolor(tmp_path / "good_byobj.gcode.3mf", "\n".join(by_obj_lines) + "\n")
+    rep_byobj = audit_gcode_3mf(good_byobj)
+    assert rep_byobj["pass"] is True and rep_byobj["warnings"] == []
+    assert p2s_slice.audit_gcode_3mf(good_byobj)["pass"] is True
+
+    # 3) True single-object multi-color inlay (object 110 uses both T0 and T1 on each layer) -> PASS
+    inlay_lines = list(header_by_layer)
+    for layer in range(3):
+        inlay_lines.extend(
+            [
+                "; CHANGE_LAYER",
+                f"; Z_HEIGHT: {0.2 * (layer + 1):.1f}",
+                "M620 S0A",
+                "T0",
+                "M621 S0A",
+                "; start printing object, unique label id: 110",
+                "; FEATURE: Outer wall",
+                "G0 X40.0 Y40.0",
+                "G1 X80.0 Y40.0 E1.2",
+                "; stop printing object, unique label id: 110",
+                "M620 S1A",
+                "T1",
+                "M621 S1A",
+                "; start printing object, unique label id: 110",
+                "; FEATURE: Inner wall",
+                "G0 X50.0 Y50.0",
+                "G1 X60.0 Y50.0 E0.4",
+                "; stop printing object, unique label id: 110",
+            ]
+        )
+    good_inlay = pack_multicolor(tmp_path / "good_inlay.gcode.3mf", "\n".join(inlay_lines) + "\n")
+    rep_inlay = audit_gcode_3mf(good_inlay)
+    assert rep_inlay["pass"] is True and rep_inlay["warnings"] == []
+
+    # 4) Single-color object using dedicated support-interface filament (T1 only on Support interface) -> PASS
+    sup_lines = list(header_by_layer)
+    for layer in range(3):
+        sup_lines.extend(
+            [
+                "; CHANGE_LAYER",
+                f"; Z_HEIGHT: {0.2 * (layer + 1):.1f}",
+                "M620 S0A",
+                "T0",
+                "M621 S0A",
+                "; start printing object, unique label id: 110",
+                "; FEATURE: Outer wall",
+                "G0 X40.0 Y40.0",
+                "G1 X80.0 Y40.0 E1.2",
+                "M620 S1A",
+                "T1",
+                "M621 S1A",
+                "; FEATURE: Support interface",
+                "G0 X45.0 Y45.0",
+                "G1 X55.0 Y45.0 E0.4",
+                "; stop printing object, unique label id: 110",
+            ]
+        )
+    good_sup = pack_multicolor(tmp_path / "good_sup.gcode.3mf", "\n".join(sup_lines) + "\n")
+    rep_sup = audit_gcode_3mf(good_sup)
+    assert rep_sup["pass"] is True and rep_sup["warnings"] == []
+
+    # 5) Gateway HTTP upload endpoint returns 422 on avoidable by-layer swaps
+    runtime = GatewayRuntime.from_config(make_config(cf_enabled=False))
+    monkeypatch.setattr(engine, "list_storage_entries", lambda *a, **kw: [])
+    monkeypatch.setattr(engine, "upload_and_verify_model", lambda *a, **kw: {})
+    app_client = TestClient(
+        create_app(runtime), headers={"Authorization": f"Bearer {ALICE_TOKEN}"}
+    )
+    resp = app_client.post(
+        "/v1/projects/upload", files={"file": ("combo.gcode.3mf", bad_combo.read_bytes())}
+    )
+    assert resp.status_code == 422
+    assert "print_sequence=by object" in resp.json()["detail"]["suggested_overrides"]

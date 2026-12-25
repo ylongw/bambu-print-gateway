@@ -107,6 +107,8 @@ _PROCESS_PROFILE_KEYS: tuple[str, ...] = (
     "print_settings_id",
     "enable_support",
     "support_type",
+    "print_sequence",
+    "enable_prime_tower",
 )
 _PROCESS_PROFILE_SET = frozenset(_PROCESS_PROFILE_KEYS)
 _HEADER_META_KEYS = frozenset(
@@ -151,7 +153,9 @@ def _strip_gcode_val(raw: str | None) -> str | None:
     return val or None
 
 
-_FEEDBACK_SKIP_RISK_IDS = frozenset({"aux_fan", "default_flow", "prime_line_proximity"})
+_FEEDBACK_SKIP_RISK_IDS = frozenset(
+    {"aux_fan", "default_flow", "prime_line_proximity", "avoidable_by_layer_swaps"}
+)
 
 
 def quality_risks(profile: dict[str, Any], *, petg_matte: bool) -> dict[str, str]:
@@ -279,6 +283,7 @@ def _scan_gcode_lines(lines: Iterable[str]) -> dict[str, Any]:
                 ):
                     has_aux_m106 = True
         elif first_ch == "T":
+            tracker.on_command(line)
             if line == "T0" or line.startswith(("T0 ", "T0\t", "T0;")):
                 found_tokens.add("T0")
                 has_t_slot = True
