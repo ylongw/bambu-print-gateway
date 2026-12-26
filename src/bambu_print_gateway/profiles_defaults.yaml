@@ -10,6 +10,7 @@ common_process:
   brim_width: "0"
   sparse_infill_pattern: gyroid
   reduce_crossing_wall: "1"
+  seam_placement_away_from_overhangs: "1"
 
 plates:
   cold:
@@ -63,7 +64,7 @@ filaments:
     family: PETG
     filament_id: GFG03
     base_preset: Bambu PETG Matte @BBL P2S 0.4 nozzle
-    evidence: [flow-calibration, temp-tower, retraction-mesh, dimensional-fit, top-surface, cold-plate-55c, bottom-chamfer-cooling]
+    evidence: [flow-calibration, temp-tower, retraction-mesh, dimensional-fit, top-surface, cold-plate-55c, bottom-chamfer-cooling, overhang-corner-cooling]
     filament_overrides:
       nozzle_temperature: ["245", "245", "245"]
       nozzle_temperature_initial_layer: ["245", "245", "245"]
@@ -75,7 +76,7 @@ filaments:
       fan_max_speed: ["45"]
       overhang_fan_speed: ["60"]
       overhang_fan_threshold: ["25%"]
-      pre_start_fan_time: ["0"]
+      pre_start_fan_time: ["2"]
       close_fan_the_first_x_layers: ["1"]
       additional_cooling_fan_speed: ["0"]
       temperature_vitrification: ["70"]
@@ -90,7 +91,7 @@ filaments:
     evidence: []
     filament_overrides:
       additional_cooling_fan_speed: ["0"]
-      pre_start_fan_time: ["0"]
+      pre_start_fan_time: ["2"]
   petg-hf:
     aliases: [petg_hf, gfg02]
     status: official_baseline
@@ -100,7 +101,7 @@ filaments:
     evidence: []
     filament_overrides:
       additional_cooling_fan_speed: ["0"]
-      pre_start_fan_time: ["0"]
+      pre_start_fan_time: ["2"]
   pla-basic:
     aliases: [pla, pla_basic, gfa00]
     status: official_baseline
@@ -123,7 +124,7 @@ scenarios:
     status: calibrated
     base_process: 0.20mm Standard @BBL P2S
     calibrated_for_filaments: [petg-matte]
-    evidence: [dimensional-fit, top-surface, top-surface-speed, thick-solid-guard, top-multiwall]
+    evidence: [dimensional-fit, top-surface, top-surface-speed, thick-solid-guard, top-multiwall, overhang-corner-cooling]
     process_overrides:
       wall_generator: arachne
       wall_loops: "3"
@@ -147,11 +148,13 @@ scenarios:
       xy_contour_compensation: "0"
       xy_hole_compensation: "0"
       seam_position: aligned
+      seam_placement_away_from_overhangs: "1"
       resolution: "0.025"
       overhang_speed_classic: "1"
-      overhang_2_4_speed: ["45", "45", "45"]
-      overhang_3_4_speed: ["30", "30", "30"]
-      overhang_4_4_speed: ["15", "15", "15"]
+      overhang_1_4_speed: ["50", "50", "50"]
+      overhang_2_4_speed: ["25", "25", "25"]
+      overhang_3_4_speed: ["20", "20", "20"]
+      overhang_4_4_speed: ["10", "10", "10"]
   dense_mesh:
     status: calibrated
     extends: structural

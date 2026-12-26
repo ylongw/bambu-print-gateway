@@ -449,3 +449,117 @@ def test_avoidable_by_layer_multicolor_swaps_blocked_while_by_object_and_inlays_
     )
     assert resp.status_code == 422
     assert "print_sequence=by object" in resp.json()["detail"]["suggested_overrides"]
+
+
+def test_overhang_corner_cooling_gate_blocks_starved_sharp_lugs_and_passes_prespun_slow_lugs(
+    tmp_path: Path,
+):
+    import json
+    import zipfile
+
+    from bambu_print_gateway.tools import p2s_slice
+
+    def build_hinge_lug_gcode(*, pre_spin: bool, lug_speed_mms: float) -> str:
+        lines = [
+            "; CONFIG_BLOCK_START",
+            "; printer_model = Bambu Lab P2S",
+            "; nozzle_diameter = 0.4",
+            "; filament_type = PETG",
+            "; filament_ids = GFG03",
+            "; filament_flow_ratio = 0.97",
+            "; only_one_wall_top = 0",
+            "; top_one_wall_type = not apply",
+            f"; pre_start_fan_time = {2 if pre_spin else 0}",
+            "; overhang_1_4_speed = 50",
+            f"; overhang_2_4_speed = {int(lug_speed_mms)}",
+            "; overhang_3_4_speed = 20",
+            "; overhang_4_4_speed = 10",
+            f"; seam_placement_away_from_overhangs = {1 if pre_spin else 0}",
+            "; CONFIG_BLOCK_END",
+            ";===== P2S start gcode =====",
+            "M620 M",
+            "M620 S0A",
+            "T0",
+            "M621 S0A",
+            "M140 S55",
+        ]
+        f_wall = int(80.0 * 60)
+        f_lug = int(lug_speed_mms * 60)
+        for layer in range(1, 22):
+            lines.extend(
+                [
+                    "; CHANGE_LAYER",
+                    f"; Z_HEIGHT: {layer * 0.2:.2f}",
+                    "M106 P0 S89",
+                    "; start printing object, unique label id: 110",
+                    "; FEATURE: Outer wall",
+                    "G0 X30.0 Y30.0 F30000",
+                    f"G1 F{f_wall}",
+                    "G1 X210.0 Y30.0 E6.0",
+                ]
+            )
+            if pre_spin:
+                # Spin up to 60% (S153) 2.25 s (180 mm @ 80 mm/s) before reaching the 4 mm overhanging lug
+                lines.extend(
+                    [
+                        "M106 P0 S153",
+                        "G1 X210.0 Y110.0 E3.0",
+                        "G1 X110.0 Y110.0 E3.5",
+                    ]
+                )
+            else:
+                lines.extend(
+                    [
+                        "G1 X210.0 Y110.0 E3.0",
+                        "G1 X110.5 Y110.0 E3.5",
+                        "M106 P0 S153",
+                        "G1 X110.0 Y110.0 E0.02",
+                    ]
+                )
+            # Protruding 4 mm wide 45-deg overhanging hinge ear with sharp 90-deg exit corner
+            lines.extend(
+                [
+                    f"G1 X110.0 Y113.0 E0.10 F{f_wall}",
+                    f"G1 X105.0 Y113.0 E0.18 F{f_lug}",
+                    f"G1 X105.0 Y110.0 E0.10 F{f_wall}",
+                    "M106 P0 S89",
+                    "G1 X30.0 Y110.0 E2.5",
+                    "G1 X30.0 Y30.0 E2.6",
+                    "; stop printing object, unique label id: 110",
+                ]
+            )
+        return "\n".join(lines) + "\n"
+
+    def pack(path: Path, gcode: str) -> Path:
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("Metadata/plate_1.json", json.dumps({"bed_type": "supertack_plate"}))
+            zf.writestr(
+                "Metadata/slice_info.config",
+                '<config><plate><metadata key="index" value="1"/><metadata key="outside" value="false"/>'
+                '<filament id="1" type="PETG" used_g="40" total_load_time="26"/></plate></config>',
+            )
+            zf.writestr("Metadata/plate_1.gcode", gcode)
+        return path
+
+    bad_lug = pack(
+        tmp_path / "starved_fast_lug.gcode.3mf",
+        build_hinge_lug_gcode(pre_spin=False, lug_speed_mms=35.0),
+    )
+    rep_bad = audit_gcode_3mf(bad_lug)
+    assert rep_bad["pass"] is False
+    assert any("单侧卷边撕裂" in msg for msg in rep_bad["quality_failures"])
+    assert "pre_start_fan_time=2" in rep_bad["suggested_overrides"]
+    assert "overhang_2_4_speed=25" in rep_bad["suggested_overrides"]
+    assert "seam_placement_away_from_overhangs=1" in rep_bad["suggested_overrides"]
+    assert "--set-filament pre_start_fan_time=2" in rep_bad["recommended_slice_args"]
+    assert "--set overhang_2_4_speed=25" in rep_bad["recommended_slice_args"]
+    assert p2s_slice.audit_gcode_3mf(bad_lug)["pass"] is False
+
+    good_lug = pack(
+        tmp_path / "prespun_slow_lug.gcode.3mf",
+        build_hinge_lug_gcode(pre_spin=True, lug_speed_mms=22.0),
+    )
+    rep_good = audit_gcode_3mf(good_lug)
+    assert rep_good["pass"] is True
+    assert rep_good["quality_failures"] == []
+    assert p2s_slice.audit_gcode_3mf(good_lug)["pass"] is True

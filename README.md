@@ -95,8 +95,8 @@
 
 - `plate_groups.cold.bed_temps_by_family` 是生效床温。`bed_temp_presets.summer` 和 `winter` 是手动切换用的参考值。可向 `PUT /v1/profiles/overrides` 发送 `{"plate_groups":{"cold":{"bed_temps_by_family":{"PETG":48,"PLA":38}}}}` 即时调整。使用 `DELETE /v1/profiles/overrides` 清除运行时覆盖，恢复部署值。
 - `filaments` 中的 PETG Matte 已标定。PETG Basic、PETG HF、PLA Basic 和 PLA Matte 使用官方基线。自定义标定耗材请填写 `status: calibrated`、`evidence` 标签列表及对应的切片预设，旧版编号字符串仍有效。
-- `scenarios` 包含 `structural`（0.20 mm）、`dense_mesh`（0.16 mm）和实验性的 `fine`（0.12 mm），默认关闭顶面单墙（`only_one_wall_top: "0"` 与 `top_one_wall_type: "not apply"` 自动同步）并收敛顶面速度、重叠率与首层关风层数。仅对工况明确列出的已标定 PETG 耗材应用专属参数。`tolerances` 提供实测尺寸参考，可通过 `profiles tolerances --filament petg-matte` 查询。
-- 网关与 `p2s_slice.py` 默认启用**模式 B 流式刀路质量门禁**：逐行扫描 G-code 几何轨迹与工艺组合（如独立纯色多件同盘按层高频换色、卧放弧顶单墙碎锯齿、拱顶长跨度 `Floating vertical shell`、贴底倒角/底弧象脚悬垂、厚底高重叠及 PETG Matte 侧吹/高速顶面），命中高置信度缺陷风险时默认拦截上传（`HTTP 422 SLICE_AUDIT_FAILED`）并返回 `suggested_overrides` 与可直接粘贴重切的 `recommended_slice_args`（独立多色小件满足避让间距时改用 `print_sequence=by object`，放不下则拆分为纯色独立分盘）；人工确认需放行时可显式传 `--allow-quality-warnings`。
+- `scenarios` 包含 `structural`（0.20 mm）、`dense_mesh`（0.16 mm）和实验性的 `fine`（0.12 mm），默认关闭顶面单墙（`only_one_wall_top: "0"` 与 `top_one_wall_type: "not apply"` 自动同步）、开启风扇提前 2s 预转（`pre_start_fan_time: ["2"]`）、收紧悬垂分级速度（`50/25/20/10 mm/s`）与悬垂避缝（`seam_placement_away_from_overhangs: "1"`），并收敛顶面速度、重叠率与首层关风层数。仅对工况明确列出的已标定 PETG 耗材应用专属参数。`tolerances` 提供实测尺寸参考，可通过 `profiles tolerances --filament petg-matte` 查询。
+- 网关与 `p2s_slice.py` 默认启用**模式 B 流式刀路质量门禁**：逐行扫描 G-code 几何轨迹与工艺组合（如独立纯色多件同盘按层高频换色、窄悬垂凸耳鼓风机迟滞叠加出弯锐角高速卷边、卧放弧顶单墙碎锯齿、拱顶长跨度 `Floating vertical shell`、贴底倒角/底弧象脚悬垂、厚底高重叠及 PETG Matte 侧吹/高速顶面），命中高置信度缺陷风险时默认拦截上传（`HTTP 422 SLICE_AUDIT_FAILED`）并返回 `suggested_overrides` 与可直接粘贴重切的 `recommended_slice_args`（独立多色小件满足避让间距时改用 `print_sequence=by object`，放不下则拆分为纯色独立分盘）；人工确认需放行时可显式传 `--allow-quality-warnings`。
 - 切片时 `--plate auto` 使用网关登记的实物板。网关离线时检查缓存中的板型和版本。显式使用 `--no-gateway-profiles` 时，冷打板传 `--plate cold` 或 `--bed "Supertack Plate"`，并按实物上限指定 `--bed-temp`。
 
 ## 客户端与 AI Agent 使用

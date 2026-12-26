@@ -38,6 +38,10 @@ _SPEED_RANGES = {
     "inner_wall_speed": (3, 1, 500),
     "top_surface_speed": (3, 1, 500),
     "internal_solid_infill_speed": (3, 1, 500),
+    "overhang_1_4_speed": (3, 0, 500),
+    "overhang_2_4_speed": (3, 1, 500),
+    "overhang_3_4_speed": (3, 1, 500),
+    "overhang_4_4_speed": (3, 1, 500),
 }
 _FIRST_LAYER_SPEEDS = {
     "initial_layer_speed": (3, 1, 150),
@@ -251,8 +255,11 @@ def _validate_scenarios(data: dict, patches: dict, deployment: bool) -> None:
                 "infill_wall_overlap",
                 "only_one_wall_top",
                 "top_one_wall_type",
+                "seam_placement_away_from_overhangs",
             },
         )
+        if process.get("seam_placement_away_from_overhangs", "1") not in ("0", "1"):
+            raise ProfileError("seam_placement_away_from_overhangs 需要字符串 0 或 1")
         if process.get("only_one_wall_top", "0") not in ("0", "1"):
             raise ProfileError("only_one_wall_top 需要字符串 0 或 1")
         if process.get("top_one_wall_type", "not apply") not in (

@@ -111,6 +111,9 @@ def generate_diagnostic_hints(
         hints.append(risks["narrow_top_one_wall"])
     if "dome_floating_shell" in risks and tags & {"stringing", "overhang_curl", "under_extrusion"}:
         hints.append(risks["dome_floating_shell"])
+    for key in ("overhang_corner_cooling", "overhang_fan_lag"):
+        if key in risks and tags & {"overhang_curl", "stringing", "seam", "under_extrusion"}:
+            hints.append(risks[key])
     if matte and tags & {"top_pinhole", "infill_overlap_ridge"}:
         if "top" in risks:
             hints.append(risks["top"])

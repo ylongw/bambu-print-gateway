@@ -132,6 +132,7 @@ def test_matte_structural(client):
     assert f["filament_retraction_length"] == ["0.4"] * 3
     assert f["filament_wipe_distance"] == ["0.5"] * 3
     assert f["additional_cooling_fan_speed"] == ["0"]
+    assert f["pre_start_fan_time"] == ["2"]
     assert [f[k] for k in ("fan_min_speed", "fan_max_speed", "overhang_fan_speed")] == [
         ["35"],
         ["45"],
@@ -142,6 +143,16 @@ def test_matte_structural(client):
     assert (p["outer_wall_speed"], p["inner_wall_speed"]) == (["80"] * 3, ["100"] * 3)
     assert (p["top_surface_pattern"], p["infill_wall_overlap"]) == ("monotonic", "25%")
     assert (p["only_one_wall_top"], p["top_one_wall_type"]) == ("0", "not apply")
+    assert p["seam_placement_away_from_overhangs"] == "1"
+    assert [
+        p[k]
+        for k in (
+            "overhang_1_4_speed",
+            "overhang_2_4_speed",
+            "overhang_3_4_speed",
+            "overhang_4_4_speed",
+        )
+    ] == [["50"] * 3, ["25"] * 3, ["20"] * 3, ["10"] * 3]
 
 
 @pytest.mark.parametrize(
@@ -173,14 +184,20 @@ def test_cold_scenarios(client, scenario, process, outer, inner):
     assert p["internal_solid_infill_speed"] == ["120"] * 3
     assert p["infill_wall_overlap"] == "25%"
     assert (p["only_one_wall_top"], p["top_one_wall_type"]) == ("0", "not apply")
+    assert p["seam_placement_away_from_overhangs"] == "1"
+    assert p["overhang_2_4_speed"] == ["25"] * 3
     assert r["filament_overrides"]["close_fan_the_first_x_layers"] == ["1"]
+    assert r["filament_overrides"]["pre_start_fan_time"] == ["2"]
 
 
 def test_scenario_speed_and_top_wall_overrides(client):
     process = {
         "top_surface_speed": ["1", "80", "500"],
         "internal_solid_infill_speed": ["120"] * 3,
+        "overhang_1_4_speed": ["0", "50", "50"],
+        "overhang_2_4_speed": ["25"] * 3,
         "only_one_wall_top": "0",
+        "seam_placement_away_from_overhangs": "1",
         "infill_wall_overlap": "35%",
     }
 
@@ -207,11 +224,12 @@ def test_scenario_speed_and_top_wall_overrides(client):
     )
     assert put({"only_one_wall_top": "0", "top_one_wall_type": "all top"}).status_code == 422
     assert put({"top_one_wall_type": "none"}).status_code == 422
-    for key in ("top_surface_speed", "internal_solid_infill_speed"):
+    for key in ("top_surface_speed", "internal_solid_infill_speed", "overhang_2_4_speed"):
         for bad in (["0"] * 3, ["501"] * 3, ["10.5"] * 3, ["80"], [80] * 3):
             assert put({key: bad}).status_code == 422
     for bad in ("2", 1, True, ["1"], None):
         assert put({"only_one_wall_top": bad}).status_code == 422
+        assert put({"seam_placement_away_from_overhangs": bad}).status_code == 422
 
 
 @pytest.mark.parametrize("filament", ["pla-basic", "gfa01", "petg", "petg_hf"])
@@ -230,9 +248,10 @@ def test_baselines_preserve_official_cooling_and_process(client, filament, plate
         assert r["process_preset"].startswith(process)
         assert "outer_wall_speed" not in r["process_overrides"]
         assert r["process_overrides"]["brim_type"] == "no_brim"
+        assert r["process_overrides"]["seam_placement_away_from_overhangs"] == "1"
         expected = {bed: [temp], bed + "_initial_layer": [temp]}
         if not pla:
-            expected.update(additional_cooling_fan_speed=["0"], pre_start_fan_time=["0"])
+            expected.update(additional_cooling_fan_speed=["0"], pre_start_fan_time=["2"])
         assert r["filament_overrides"] == expected
 
 

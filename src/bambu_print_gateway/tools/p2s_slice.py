@@ -247,6 +247,7 @@ _FILAMENT_OVERRIDE_KEYS = frozenset(
         "fan_max_speed",
         "overhang_fan_speed",
         "overhang_fan_threshold",
+        "pre_start_fan_time",
         "filament_retraction_length",
         "filament_wipe_distance",
     }
@@ -331,7 +332,34 @@ class _ToolpathQualityTracker:
         self.avoidable_swap_layers = 0
         self.avoidable_swap_obj_count = 0
 
+        self.cur_f_mms = 50.0
+        self.cmd_fan_pct = 0.0
+        self.eff_fan_pct = 0.0
+        self.layer_base_fan_pct = -1.0
+        self.global_ref_outer_v = 0.0
+        self.layer_ref_outer_v = 0.0
+        self.prev_wall_ux = 0.0
+        self.prev_wall_uy = 0.0
+        self.prev_wall_was_oh = False
+        self.prev_wall_v = 0.0
+        self.layer_oh_starved = False
+        self.layer_oh_fast_corner = False
+        self.oh_starved_layers = 0
+        self.oh_starved_segs = 0
+        self.oh_fast_corner_layers = 0
+        self.oh_fast_corners = 0
+        self.oh_min_eff_fan_pct = 100.0
+        self.oh_target_fan_pct = 0.0
+        self.oh_corner_max_v = 0.0
+
     def flush_layer(self) -> None:
+        if self.layer_oh_starved:
+            self.oh_starved_layers += 1
+        if self.layer_oh_fast_corner:
+            self.oh_fast_corner_layers += 1
+        self.layer_oh_starved = False
+        self.layer_oh_fast_corner = False
+
         if self.cur_layer_obj_tools:
             if all(len(ts) == 1 for ts in self.cur_layer_obj_tools.values()):
                 layer_tools: set[int] = set().union(*self.cur_layer_obj_tools.values())
@@ -394,6 +422,9 @@ class _ToolpathQualityTracker:
         if line.startswith("; CHANGE_LAYER"):
             self.flush_layer()
             self.cur_layer += 1
+            self.layer_base_fan_pct = self.cmd_fan_pct
+            self.layer_ref_outer_v = 0.0
+            self.prev_wall_was_oh = False
         elif line.startswith("; Z_HEIGHT:"):
             try:
                 self.cur_z = float(line.split(":", 1)[1].strip())
@@ -402,6 +433,7 @@ class _ToolpathQualityTracker:
         elif line.startswith("; start printing object, unique label id:"):
             oid = line.split(":", 1)[1].strip()[:32] or "0"
             self.cur_obj = oid
+            self.prev_wall_was_oh = False
             if len(self.obj_layer_seen) < 64 or oid in self.obj_layer_seen:
                 prev_gl, cnt = self.obj_layer_seen.get(oid, (-1, 0))
                 if prev_gl != self.cur_layer:
@@ -413,6 +445,7 @@ class _ToolpathQualityTracker:
         elif line.startswith("; stop printing object"):
             self.cur_obj = "0"
             self.cur_obj_layer = 0
+            self.prev_wall_was_oh = False
         elif (
             line.startswith("; FEATURE:")
             or line.startswith(";TYPE:")
@@ -421,6 +454,7 @@ class _ToolpathQualityTracker:
             feat = line.split(":", 1)[1].strip()
             self.cur_feat = feat
             self.in_model = feat not in ("Custom", "Prime tower", "Skirt", "Brim")
+            self.prev_wall_was_oh = False
 
     def on_command(self, line: str) -> None:
         first_ch = line[0]
@@ -433,10 +467,23 @@ class _ToolpathQualityTracker:
                     self.cur_tool = slot
                     self.active_tools.add(slot)
             return
-        if first_ch == "M" and line.startswith(("M106 ", "M106\t")):
-            if "P" not in line or "P0" in line:
-                if mf := _GCODE_FAN_S_RE.search(line):
-                    self.cur_part_fan = float(mf.group(1))
+        if first_ch == "M":
+            if line.startswith(("M106 ", "M106\t")):
+                if "P" not in line or "P0" in line:
+                    if mf := _GCODE_FAN_S_RE.search(line):
+                        s_val = float(mf.group(1))
+                        self.cur_part_fan = s_val
+                        self.cmd_fan_pct = min(100.0, max(0.0, s_val * (100.0 / 255.0)))
+                        if (
+                            self.layer_base_fan_pct < 0.0
+                            or self.cmd_fan_pct < self.layer_base_fan_pct
+                        ):
+                            self.layer_base_fan_pct = self.cmd_fan_pct
+            elif line == "M107" or line.startswith(("M107 ", "M107\t", "M107;")):
+                if "P" not in line or "P0" in line:
+                    self.cur_part_fan = 0.0
+                    self.cmd_fan_pct = 0.0
+                    self.layer_base_fan_pct = 0.0
             return
         if first_ch != "G":
             return
@@ -444,6 +491,10 @@ class _ToolpathQualityTracker:
         if not mm:
             return
         body = mm.group(1)
+        if mf := _GCODE_F_RE.search(body):
+            fv = float(mf.group(1))
+            if fv > 0.0:
+                self.cur_f_mms = fv / 60.0
         mx = _GCODE_X_RE.search(body)
         my = _GCODE_Y_RE.search(body)
         if not mx and not my:
@@ -451,7 +502,16 @@ class _ToolpathQualityTracker:
         nx = float(mx.group(1)) if mx else self.cur_x
         ny = float(my.group(1)) if my else self.cur_y
         x0, y0 = self.cur_x, self.cur_y
-        if self.in_model and "E" in body and _GCODE_E_POS_RE.search(body):
+        eff_before = self.eff_fan_pct
+        if nx is not None and ny is not None and x0 is not None and y0 is not None:
+            move_dist = math.hypot(nx - x0, ny - y0)
+            if move_dist > 0.0:
+                dt = move_dist / max(self.cur_f_mms, 1.0)
+                self.eff_fan_pct += (self.cmd_fan_pct - self.eff_fan_pct) * (
+                    1.0 - math.exp(-dt / 0.8)
+                )
+        is_ext = self.in_model and "E" in body and bool(_GCODE_E_POS_RE.search(body))
+        if is_ext:
             if nx is not None and ny is not None:
                 self.x_min = nx if self.x_min is None else min(self.x_min, nx)
                 self.x_max = nx if self.x_max is None else max(self.x_max, nx)
@@ -499,16 +559,78 @@ class _ToolpathQualityTracker:
                         b2[3] = max(b2[3], py, ny)
                         if self.cur_part_fan <= 1.0:
                             self.obj_l2_zero_fan.add(oid)
+                    if dist >= 0.25:
+                        ux = (nx - px) / dist
+                        uy = (ny - py) / dist
+                        v = self.cur_f_mms
+                        if (
+                            self.cur_layer >= 4
+                            and self.cur_feat == "Outer wall"
+                            and dist >= 2.0
+                            and (
+                                self.layer_base_fan_pct < 0.0
+                                or self.cmd_fan_pct <= self.layer_base_fan_pct + 3.0
+                            )
+                        ):
+                            if v > self.layer_ref_outer_v:
+                                self.layer_ref_outer_v = v
+                            if v > self.global_ref_outer_v:
+                                self.global_ref_outer_v = v
+                        ref_v = (
+                            self.layer_ref_outer_v
+                            if self.layer_ref_outer_v >= 20.0
+                            else (
+                                self.global_ref_outer_v
+                                if self.global_ref_outer_v >= 20.0
+                                else 80.0
+                            )
+                        )
+                        fan_jumped = (
+                            self.layer_base_fan_pct >= 0.0
+                            and self.cmd_fan_pct >= self.layer_base_fan_pct + 8.0
+                        )
+                        is_oh = self.cur_layer >= 4 and (
+                            self.cur_feat == "Overhang wall"
+                            or (fan_jumped and v <= ref_v * 0.72)
+                        )
+                        if self.prev_wall_was_oh and dist >= 0.35:
+                            dot = self.prev_wall_ux * ux + self.prev_wall_uy * uy
+                            if dot <= 0.42 and self.prev_wall_v >= 28.0:
+                                self.layer_oh_fast_corner = True
+                                self.oh_fast_corners += 1
+                                if self.prev_wall_v > self.oh_corner_max_v:
+                                    self.oh_corner_max_v = self.prev_wall_v
+                        if is_oh and dist >= 1.2:
+                            eff_mid = 0.5 * (eff_before + self.eff_fan_pct)
+                            if fan_jumped and eff_mid < self.cmd_fan_pct - 8.0:
+                                self.layer_oh_starved = True
+                                self.oh_starved_segs += 1
+                                if eff_mid < self.oh_min_eff_fan_pct:
+                                    self.oh_min_eff_fan_pct = eff_mid
+                                if self.cmd_fan_pct > self.oh_target_fan_pct:
+                                    self.oh_target_fan_pct = self.cmd_fan_pct
+                            self.prev_wall_was_oh = True
+                            self.prev_wall_ux = ux
+                            self.prev_wall_uy = uy
+                            self.prev_wall_v = v
+                        else:
+                            self.prev_wall_was_oh = False
                 elif self.cur_feat == "Top surface" and dist > 0.05:
+                    self.prev_wall_was_oh = False
                     self.top_tot_cur += 1
                     if dist <= 2.2:
                         self.top_short_cur += 1
                         if len(self.cur_obj_top_short) < 64 or oid in self.cur_obj_top_short:
                             self.cur_obj_top_short[oid] = self.cur_obj_top_short.get(oid, 0) + 1
                 elif self.cur_feat == "Floating vertical shell" and dist > 0.0:
+                    self.prev_wall_was_oh = False
                     if len(self.cur_obj_fvs_max) < 64 or oid in self.cur_obj_fvs_max:
                         if dist > self.cur_obj_fvs_max.get(oid, 0.0):
                             self.cur_obj_fvs_max[oid] = dist
+                else:
+                    self.prev_wall_was_oh = False
+        else:
+            self.prev_wall_was_oh = False
         self.cur_x = nx
         self.cur_y = ny
 
@@ -546,7 +668,17 @@ class _ToolpathQualityTracker:
             profile["toolpath_active_tools"] = len(self.active_tools)
         if self.avoidable_swap_layers > 0:
             profile["toolpath_avoidable_swap_layers"] = self.avoidable_swap_layers
+            profile["toolpath_avoidable_swap_obj_count"] = self.avoidable_swap_obj_count
             profile["toolpath_avoidable_swap_objects"] = self.avoidable_swap_obj_count
+        if self.oh_starved_layers > 0:
+            profile["toolpath_overhang_starved_layers"] = self.oh_starved_layers
+            profile["toolpath_overhang_starved_segs"] = self.oh_starved_segs
+            profile["toolpath_overhang_min_eff_fan_pct"] = round(self.oh_min_eff_fan_pct, 1)
+            profile["toolpath_overhang_target_fan_pct"] = round(self.oh_target_fan_pct, 1)
+        if self.oh_fast_corner_layers > 0:
+            profile["toolpath_overhang_fast_corner_layers"] = self.oh_fast_corner_layers
+            profile["toolpath_overhang_fast_corners"] = self.oh_fast_corners
+            profile["toolpath_overhang_corner_max_mms"] = round(self.oh_corner_max_v, 1)
 
         if (
             self.x_min is not None
@@ -736,6 +868,67 @@ def quality_issues(
                     "sparse_infill_density=25%",
                     "vertical_shell_speed=50%",
                 ],
+            }
+        )
+
+    oh_starved_l = int(profile.get("toolpath_overhang_starved_layers") or 0)
+    oh_corner_l = int(profile.get("toolpath_overhang_fast_corner_layers") or 0)
+    oh24_cfg = max_profile_value(profile.get("overhang_2_4_speed"))
+    if (oh_starved_l >= 15 and oh_corner_l >= 12) or (
+        petg_matte and oh_corner_l >= 25 and oh24_cfg >= 35
+    ):
+        min_eff = float(profile.get("toolpath_overhang_min_eff_fan_pct") or 0.0)
+        tgt_fan = float(profile.get("toolpath_overhang_target_fan_pct") or 60.0)
+        corner_v = float(profile.get("toolpath_overhang_corner_max_mms") or oh24_cfg)
+        oh_fixes: list[str] = []
+        if oh_starved_l >= 15 or max_profile_value(profile.get("pre_start_fan_time")) < 2:
+            oh_fixes.append("pre_start_fan_time=2")
+        oh14_cfg = max_profile_value(profile.get("overhang_1_4_speed"))
+        oh34_cfg = max_profile_value(profile.get("overhang_3_4_speed"))
+        oh44_cfg = max_profile_value(profile.get("overhang_4_4_speed"))
+        if "overhang_1_4_speed" not in profile or oh14_cfg == 0 or oh14_cfg > 50:
+            oh_fixes.append("overhang_1_4_speed=50")
+        if "overhang_2_4_speed" not in profile or oh24_cfg == 0 or oh24_cfg > 25 or oh_corner_l >= 12:
+            oh_fixes.append("overhang_2_4_speed=25")
+        if "overhang_3_4_speed" not in profile or oh34_cfg == 0 or oh34_cfg > 20:
+            oh_fixes.append("overhang_3_4_speed=20")
+        if "overhang_4_4_speed" not in profile or oh44_cfg == 0 or oh44_cfg > 10:
+            oh_fixes.append("overhang_4_4_speed=10")
+        if str(profile.get("seam_placement_away_from_overhangs") or "0").strip() != "1":
+            oh_fixes.append("seam_placement_away_from_overhangs=1")
+        fan_clause = (
+            f"局部悬垂前未预转风扇（{oh_starved_l} 层实效风量仅 {min_eff:.1f}% < 目标 {tgt_fan:.0f}%）且"
+            if oh_starved_l >= 15
+            else ""
+        )
+        issues.append(
+            {
+                "id": "overhang_corner_cooling",
+                "blocking": True,
+                "message": (
+                    f"检测到{fan_clause} {oh_corner_l} 层悬垂出弯锐角速度偏高（达 {corner_v:.1f} mm/s），"
+                    "窄悬垂凸耳/斜坡出弯侧极易因未凝固急转弯产生单侧卷边撕裂。"
+                    "建议开启风扇提前 2s 预转（pre_start_fan_time=2），并将悬垂分级速度收紧至 "
+                    "50/25/20/10 mm/s、开启 seam_placement_away_from_overhangs=1。"
+                ),
+                "suggested_overrides": oh_fixes or [
+                    "pre_start_fan_time=2",
+                    "overhang_2_4_speed=25",
+                ],
+            }
+        )
+    elif oh_starved_l >= 15:
+        min_eff = float(profile.get("toolpath_overhang_min_eff_fan_pct") or 0.0)
+        tgt_fan = float(profile.get("toolpath_overhang_target_fan_pct") or 60.0)
+        issues.append(
+            {
+                "id": "overhang_fan_lag",
+                "blocking": False,
+                "message": (
+                    f"检测到 {oh_starved_l} 层短促局部悬垂未开启风扇预转（鼓风机惯性下实效风量仅 "
+                    f"{min_eff:.1f}% < 目标 {tgt_fan:.0f}%），建议设 pre_start_fan_time=2 提前 2s 建压。"
+                ),
+                "suggested_overrides": ["pre_start_fan_time=2"],
             }
         )
 
@@ -1252,6 +1445,9 @@ def build_profiles(
         synced_overrides["only_one_wall_top"] = (
             "0" if str(synced_overrides["top_one_wall_type"]).strip().lower() == "not apply" else "1"
         )
+    for k, val in list(synced_overrides.items()):
+        if isinstance(process.get(k), list) and isinstance(val, str):
+            synced_overrides[k] = [val] * max(1, len(process[k]))
     process.update(synced_overrides)
     process["curr_bed_type"] = bed_type
 
@@ -1298,6 +1494,16 @@ _LOCAL_QUALITY_KEYS = frozenset(
         "infill_wall_overlap",
         "elefant_foot_compensation",
         "close_fan_the_first_x_layers",
+        "outer_wall_speed",
+        "overhang_1_4_speed",
+        "overhang_2_4_speed",
+        "overhang_3_4_speed",
+        "overhang_4_4_speed",
+        "seam_placement_away_from_overhangs",
+        "fan_min_speed",
+        "fan_max_speed",
+        "overhang_fan_speed",
+        "pre_start_fan_time",
         "top_surface_speed",
         "internal_solid_infill_speed",
         "only_one_wall_top",
